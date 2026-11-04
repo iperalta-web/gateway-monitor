@@ -849,11 +849,10 @@ function renderStats(gw, metrics, devData) {
 
   const isAdminUser = currentUser && currentUser.role === 'admin';
   const siteInfo = gw.site || {};
-  // Store gw ref for site button (covers gateways without map coordinates too)
-  window._gwMap[gw.gateway_id] = gw;
-  const gwIdSafe = gw.gateway_id.replace(/'/g, "\\'");
+  // Store gw in a simple global so the site button always has it
+  window._statsGw = gw;
   const siteBtn = isAdminUser
-    ? `<button onclick="openSiteModal(window._gwMap['${gwIdSafe}'])"
+    ? `<button onclick="openSiteModal(window._statsGw)"
         style="width:100%;margin-bottom:12px;padding:8px;background:#0d1f3c;border:1px solid #1f6feb;border-radius:7px;color:#58a6ff;cursor:pointer;font-size:.82rem;font-weight:600">
         🏢 ${siteInfo.site_name ? 'Editar sitio: '+esc(siteInfo.site_name) : 'Asignar información de sitio'}
       </button>`
@@ -1082,28 +1081,41 @@ function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').re
 let siteGw = null;  // gateway being edited
 
 async function openSiteModal(gw, overrideLat, overrideLng) {
+  if (!gw) { alert('Error: no se pudo identificar el gateway. Recarga la página.'); return; }
   siteGw = gw;
-  document.getElementById('site-modal-gwid').textContent = `${gw.name}  —  ${gw.gateway_id}`;
+
+  // Clear + open modal immediately so user sees it right away
+  document.getElementById('site-modal-gwid').textContent = (gw.name || gw.gateway_id) + '  —  ' + gw.gateway_id;
   document.getElementById('site-status').textContent = '';
-  // Load existing site data
-  try {
-    const r = await fetch(`${API}/gateways/${gw.gateway_id}/site`, {headers: authHeaders()});
-    const d = await r.json();
-    document.getElementById('site-name').value    = d.site_name    || '';
-    document.getElementById('site-address').value = d.address      || '';
-    document.getElementById('site-contact').value = d.contact      || '';
-    document.getElementById('site-install').value = d.install_date || '';
-    document.getElementById('site-desc').value    = d.description  || '';
-    document.getElementById('site-notes').value   = d.notes        || '';
-    document.getElementById('site-lat').value  = overrideLat  ?? (d.lat  ?? gw.latitude  ?? '');
-    document.getElementById('site-lng').value  = overrideLng  ?? (d.lng  ?? gw.longitude ?? '');
-    document.getElementById('site-delete-btn').style.display = d.site_name ? 'inline-block' : 'none';
-  } catch(e) {
-    document.getElementById('site-lat').value  = overrideLat  ?? gw.latitude  ?? '';
-    document.getElementById('site-lng').value  = overrideLng  ?? gw.longitude ?? '';
-    document.getElementById('site-delete-btn').style.display = 'none';
-  }
+  document.getElementById('site-name').value    = '';
+  document.getElementById('site-address').value = '';
+  document.getElementById('site-contact').value = '';
+  document.getElementById('site-install').value = '';
+  document.getElementById('site-desc').value    = '';
+  document.getElementById('site-notes').value   = '';
+  document.getElementById('site-lat').value = overrideLat != null ? overrideLat : (gw.latitude  || '');
+  document.getElementById('site-lng').value = overrideLng != null ? overrideLng : (gw.longitude || '');
+  document.getElementById('site-delete-btn').style.display = 'none';
   openModal('site-modal');
+
+  // Then load existing site data in background
+  try {
+    const r = await fetch(API + '/gateways/' + gw.gateway_id + '/site', {headers: authHeaders()});
+    if (r.ok) {
+      const d = await r.json();
+      if (d && Object.keys(d).length) {
+        document.getElementById('site-name').value    = d.site_name    || '';
+        document.getElementById('site-address').value = d.address      || '';
+        document.getElementById('site-contact').value = d.contact      || '';
+        document.getElementById('site-install').value = d.install_date || '';
+        document.getElementById('site-desc').value    = d.description  || '';
+        document.getElementById('site-notes').value   = d.notes        || '';
+        if (overrideLat == null && d.lat)  document.getElementById('site-lat').value = d.lat;
+        if (overrideLng == null && d.lng)  document.getElementById('site-lng').value = d.lng;
+        document.getElementById('site-delete-btn').style.display = d.site_name ? 'inline-block' : 'none';
+      }
+    }
+  } catch(e) { /* use defaults already set */ }
 }
 
 async function saveSite() {
