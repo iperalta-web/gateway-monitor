@@ -680,8 +680,8 @@ function buildPopup(gw, lat, lng) {
       ${site.description ? `<div class="sb-row"><span class="sb-label">ℹ️</span><span class="sb-val">${esc(site.description)}</span></div>` : ''}
     </div>`;
   }
-  const _gwIdJs = JSON.stringify(gw.gateway_id);
-  const editBtn = isAdmin ? `<div style="margin-top:7px"><button onclick="openSiteModal(window._gwMap[${_gwIdJs}])" style="background:#1f6feb;border:none;color:#fff;border-radius:5px;padding:4px 10px;font-size:.75em;cursor:pointer;width:100%">🏢 ${site.site_name ? 'Editar sitio' : 'Asignar sitio'}</button></div>` : '';
+  const _gwIdSafe = gw.gateway_id.replace(/'/g, "\\'");
+  const editBtn = isAdmin ? `<div style="margin-top:7px"><button onclick="openSiteModal(window._gwMap['${_gwIdSafe}'])" style="background:#1f6feb;border:none;color:#fff;border-radius:5px;padding:4px 10px;font-size:.75em;cursor:pointer;width:100%">🏢 ${site.site_name ? 'Editar sitio' : 'Asignar sitio'}</button></div>` : '';
   const dragTip = isAdmin ? `<div style="font-size:.68em;color:#6e7681;margin-top:3px">↖️ Arrastra el marcador para moverlo</div>` : '';
   return `
     <div style="font-weight:700;font-size:.95em">${esc(gw.name)}</div>
@@ -851,9 +851,9 @@ function renderStats(gw, metrics, devData) {
   const siteInfo = gw.site || {};
   // Store gw ref for site button (covers gateways without map coordinates too)
   window._gwMap[gw.gateway_id] = gw;
-  const gwIdJs = JSON.stringify(gw.gateway_id);
+  const gwIdSafe = gw.gateway_id.replace(/'/g, "\\'");
   const siteBtn = isAdminUser
-    ? `<button onclick="openSiteModal(window._gwMap[${gwIdJs}])"
+    ? `<button onclick="openSiteModal(window._gwMap['${gwIdSafe}'])"
         style="width:100%;margin-bottom:12px;padding:8px;background:#0d1f3c;border:1px solid #1f6feb;border-radius:7px;color:#58a6ff;cursor:pointer;font-size:.82rem;font-weight:600">
         🏢 ${siteInfo.site_name ? 'Editar sitio: '+esc(siteInfo.site_name) : 'Asignar información de sitio'}
       </button>`
