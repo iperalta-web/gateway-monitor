@@ -323,6 +323,29 @@ def _parse_ts_raw(raw) -> str | None:
     except Exception: pass
     return None
 
+# ─── Site overrides (custom location + metadata per gateway) ─────────────────
+
+SITES_FILE = os.path.join(BASE_DIR, "sites.json")
+_sites_lock = threading.Lock()
+
+def _load_sites() -> dict:
+    try:
+        if os.path.exists(SITES_FILE):
+            with open(SITES_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception as e:
+        log.warning(f"Could not load sites.json: {e}")
+    return {}
+
+def _save_sites(sites: dict):
+    try:
+        with open(SITES_FILE, "w", encoding="utf-8") as f:
+            json.dump(sites, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log.error(f"Could not save sites.json: {e}")
+
+gateway_sites: dict = _load_sites()
+
 # ─── Gateway state ────────────────────────────────────────────────────────────
 
 state = {
@@ -566,7 +589,20 @@ def api_reset_password(username: str, body: dict, user=Depends(require_admin)):
 @app.get("/gateways")
 def api_gateways(user=Depends(require_auth)):
     with _lock:
-        return {"gateways": state["gateways"], "last_poll": state["last_poll"], "error": state["error"]}
+        gws = state["gateways"]
+    # Merge site overrides (custom lat/lng and metadata)
+    with _sites_lock:
+        merged = []
+        for gw in gws:
+            gw = dict(gw)
+            site = gateway_sites.get(gw["gateway_id"])
+            if site:
+                if site.get("lat") is not None: gw["latitude"]  = site["lat"]
+                if site.get("lng") is not None: gw["longitude"] = site["lng"]
+                gw["site"] = site
+            merged.append(gw)
+    with _lock:
+        return {"gateways": merged, "last_poll": state["last_poll"], "error": state["error"]}
 
 @app.get("/alerts")
 def api_alerts(user=Depends(require_auth)):
@@ -657,6 +693,41 @@ def api_all_devices(user=Depends(require_auth)):
         return {"total": total, "active_24h": active24, "active_7d": active7d, "devices": devices}
     except Exception as e:
         raise HTTPException(500, str(e))
+
+# ─── Gateway sites ────────────────────────────────────────────────────────────
+
+class SiteBody(BaseModel):
+    site_name:    str = ""
+    address:      str = ""
+    description:  str = ""
+    notes:        str = ""
+    contact:      str = ""
+    install_date: str = ""
+    lat:          float | None = None
+    lng:          float | None = None
+
+@app.get("/gateways/{gateway_id}/site")
+def api_get_site(gateway_id: str, user=Depends(require_auth)):
+    with _sites_lock:
+        return gateway_sites.get(gateway_id, {})
+
+@app.post("/gateways/{gateway_id}/site")
+def api_save_site(gateway_id: str, body: SiteBody, user=Depends(require_admin)):
+    data = body.model_dump(exclude_none=True)
+    data["updated_at"] = datetime.now(timezone.utc).isoformat()
+    data["updated_by"] = user["username"]
+    with _sites_lock:
+        gateway_sites[gateway_id] = data
+        _save_sites(gateway_sites)
+    log.info(f"Site saved for {gateway_id} by {user['username']}")
+    return {"ok": True, "site": data}
+
+@app.delete("/gateways/{gateway_id}/site")
+def api_delete_site(gateway_id: str, user=Depends(require_admin)):
+    with _sites_lock:
+        gateway_sites.pop(gateway_id, None)
+        _save_sites(gateway_sites)
+    return {"ok": True}
 
 # ─── Static ────────────────────────────────────────────────────────────────────
 

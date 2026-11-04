@@ -202,6 +202,21 @@ main { overflow: hidden; position: relative; }
 .dev-time { font-size: .67rem; color: #8b949e; margin-top: 1px; }
 .dev-app  { font-size: .65rem; color: #58a6ff; background: #0d1f3c; border: 1px solid #1f3a6e; border-radius: 8px; padding: 1px 5px; white-space: nowrap; }
 
+/* ── Drag handle hint on marker ── */
+.gw-drag-hint {
+  position:absolute; bottom:-18px; left:50%; transform:translateX(-50%);
+  background:#1f6feb; color:#fff; font-size:.6rem; border-radius:4px;
+  padding:1px 5px; white-space:nowrap; pointer-events:none; opacity:0;
+  transition:opacity .2s;
+}
+.leaflet-marker-icon:hover .gw-drag-hint { opacity:1; }
+
+/* ── Site info badge in popup ── */
+.site-badge { margin-top:6px; padding:6px 8px; background:#0d1f3c; border:1px solid #1f3a6e; border-radius:6px; font-size:.75em; }
+.site-badge .sb-row { display:flex; gap:5px; margin-top:2px; }
+.site-badge .sb-label { color:#6e7681; min-width:60px; }
+.site-badge .sb-val { color:#e1e4e8; }
+
 /* ── Scrollbar ── */
 ::-webkit-scrollbar{width:5px} ::-webkit-scrollbar-track{background:transparent} ::-webkit-scrollbar-thumb{background:#30363d;border-radius:3px}
 .leaflet-popup-content-wrapper{background:#161b22;color:#e1e4e8;border:1px solid #30363d}
@@ -345,6 +360,40 @@ main { overflow: hidden; position: relative; }
       <button class="btn-sm" onclick="closeModal('email-modal')">Cancelar</button>
       <button class="btn-sm" onclick="testEmail()">Enviar prueba</button>
       <button class="btn-primary" style="width:auto;padding:8px 20px" onclick="saveEmail()">Guardar</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── SITE MODAL ─────────────────────────────────────────────────────────── -->
+<div class="modal-overlay" id="site-modal">
+  <div class="modal-box" style="width:500px">
+    <h3>🏢 Información del Sitio</h3>
+    <div style="font-size:.78rem;color:#6e7681;margin-bottom:14px" id="site-modal-gwid"></div>
+
+    <label>Nombre del sitio</label>
+    <input type="text" id="site-name" placeholder="Ej: Torre Corporativa Polanco"/>
+    <label>Dirección</label>
+    <input type="text" id="site-address" placeholder="Calle, No., Colonia, Ciudad"/>
+    <div class="form-row">
+      <div><label>Contacto responsable</label><input type="text" id="site-contact" placeholder="Nombre o teléfono"/></div>
+      <div><label>Fecha de instalación</label><input type="text" id="site-install" placeholder="YYYY-MM-DD"/></div>
+    </div>
+    <label>Descripción</label>
+    <input type="text" id="site-desc" placeholder="Tipo de instalación, piso, notas técnicas…"/>
+    <label>Notas adicionales</label>
+    <input type="text" id="site-notes" placeholder="Acceso, horarios, credenciales…"/>
+    <div class="form-row" style="margin-top:4px">
+      <div><label>Latitud</label><input type="text" id="site-lat" placeholder="19.432608"/></div>
+      <div><label>Longitud</label><input type="text" id="site-lng" placeholder="-99.133209"/></div>
+    </div>
+    <div style="font-size:.72rem;color:#6e7681;margin-top:-8px;margin-bottom:10px">
+      💡 Mueve el marcador en el mapa para actualizar las coordenadas automáticamente
+    </div>
+    <div class="modal-status" id="site-status"></div>
+    <div class="modal-footer">
+      <button class="btn-danger" id="site-delete-btn" onclick="deleteSite()" style="margin-right:auto">Borrar sitio</button>
+      <button class="btn-sm" onclick="closeModal('site-modal')">Cancelar</button>
+      <button class="btn-primary" style="width:auto;padding:8px 20px" onclick="saveSite()">Guardar sitio</button>
     </div>
   </div>
 </div>
@@ -616,29 +665,69 @@ function renderGateways(gws) {
   });
 }
 
-function updateMarker(gw) {
-  const lat = parseFloat(gw.latitude)||0, lng = parseFloat(gw.longitude)||0;
-  if (!lat && !lng) return;
-  const color      = gw.state==='ONLINE'?'#56d364':gw.state==='OFFLINE'?'#f85149':'#6e7681';
-  const fillColor  = gw.state==='ONLINE'?'#56d364':gw.state==='OFFLINE'?'#f85149':'#6e7681';
-  const kmLabel    = (coverageRadius/1000).toFixed(0);
-  const icon = L.divIcon({className:'', html:`<div style="width:14px;height:14px;border-radius:50%;background:${color};border:2px solid #fff;box-shadow:0 0 10px ${color}99;position:relative;z-index:1000"></div>`, iconSize:[14,14], iconAnchor:[7,7]});
-  const popup = `
+function buildPopup(gw, lat, lng) {
+  const color   = gw.state==='ONLINE'?'#56d364':gw.state==='OFFLINE'?'#f85149':'#6e7681';
+  const kmLabel = (coverageRadius/1000).toFixed(0);
+  const site    = gw.site || {};
+  const isAdmin = currentUser && currentUser.role === 'admin';
+  let siteHtml = '';
+  if (site.site_name || site.address) {
+    siteHtml = `<div class="site-badge">
+      <div style="font-weight:700;color:#58a6ff;margin-bottom:3px">🏢 ${esc(site.site_name||'Sitio')}</div>
+      ${site.address   ? `<div class="sb-row"><span class="sb-label">📍 Dir:</span><span class="sb-val">${esc(site.address)}</span></div>` : ''}
+      ${site.contact   ? `<div class="sb-row"><span class="sb-label">👤 Cont:</span><span class="sb-val">${esc(site.contact)}</span></div>` : ''}
+      ${site.install_date ? `<div class="sb-row"><span class="sb-label">📅 Inst:</span><span class="sb-val">${esc(site.install_date)}</span></div>` : ''}
+      ${site.description ? `<div class="sb-row"><span class="sb-label">ℹ️</span><span class="sb-val">${esc(site.description)}</span></div>` : ''}
+    </div>`;
+  }
+  const editBtn = isAdmin ? `<div style="margin-top:7px"><button onclick="openSiteModal(window._gwMap['${esc(gw.gateway_id)}'])" style="background:#1f6feb;border:none;color:#fff;border-radius:5px;padding:4px 10px;font-size:.75em;cursor:pointer;width:100%">🏢 ${site.site_name ? 'Editar sitio' : 'Asignar sitio'}</button></div>` : '';
+  const dragTip = isAdmin ? `<div style="font-size:.68em;color:#6e7681;margin-top:3px">↖️ Arrastra el marcador para moverlo</div>` : '';
+  return `
     <div style="font-weight:700;font-size:.95em">${esc(gw.name)}</div>
     <div style="font-family:monospace;font-size:.73em;color:#8b949e">${esc(gw.gateway_id)}</div>
     <div style="color:${color};margin-top:5px;font-weight:600">● ${gw.state==='ONLINE'?'En línea':gw.state==='OFFLINE'?'Offline':'Sin datos'}</div>
     <div style="font-size:.75em;color:#8b949e;margin-top:3px">📍 ${lat.toFixed(5)}, ${lng.toFixed(5)}</div>
     <div style="font-size:.75em;color:#8b949e;margin-top:2px">📡 Cobertura aprox. ~${kmLabel} km</div>
-    ${gw.last_seen_at?`<div style="font-size:.73em;color:#6e7681;margin-top:3px">Visto: ${new Date(gw.last_seen_at).toLocaleString('es-MX')}</div>`:''}`;
+    ${gw.last_seen_at?`<div style="font-size:.73em;color:#6e7681;margin-top:3px">Visto: ${new Date(gw.last_seen_at).toLocaleString('es-MX')}</div>`:''}
+    ${siteHtml}${editBtn}${dragTip}`;
+}
+
+// Global map of gw_id → gw object for popup button callbacks
+window._gwMap = window._gwMap || {};
+
+function updateMarker(gw) {
+  const lat = parseFloat(gw.latitude)||0, lng = parseFloat(gw.longitude)||0;
+  if (!lat && !lng) return;
+  const color   = gw.state==='ONLINE'?'#56d364':gw.state==='OFFLINE'?'#f85149':'#6e7681';
+  const isAdmin = currentUser && currentUser.role === 'admin';
+
+  window._gwMap[gw.gateway_id] = gw;  // keep ref for popup button
+
+  const iconHtml = `<div style="width:16px;height:16px;border-radius:50%;background:${color};border:2px solid #fff;box-shadow:0 0 10px ${color}99;cursor:${isAdmin?'move':'pointer'}"></div>`;
+  const icon = L.divIcon({className:'', html: iconHtml, iconSize:[16,16], iconAnchor:[8,8]});
 
   const isHidden = hiddenGateways.has(gw.gateway_id);
 
   // Marker
   if (markers[gw.gateway_id]) {
-    markers[gw.gateway_id].setLatLng([lat,lng]).setIcon(icon).setPopupContent(popup);
+    markers[gw.gateway_id].setLatLng([lat,lng]).setIcon(icon);
+    markers[gw.gateway_id].setPopupContent(buildPopup(gw, lat, lng));
     if (isHidden) markers[gw.gateway_id].remove(); else markers[gw.gateway_id].addTo(map);
   } else {
-    const m = L.marker([lat,lng],{icon,zIndexOffset:1000}).bindPopup(popup);
+    const m = L.marker([lat,lng], {icon, zIndexOffset:1000, draggable: isAdmin}).bindPopup(buildPopup(gw, lat, lng));
+    // Drag end: update coords + open site modal
+    if (isAdmin) {
+      m.on('dragend', function(e) {
+        const pos = e.target.getLatLng();
+        gw.latitude  = pos.lat;
+        gw.longitude = pos.lng;
+        window._gwMap[gw.gateway_id] = gw;
+        m.setPopupContent(buildPopup(gw, pos.lat, pos.lng));
+        m.openPopup();
+        // Show site modal pre-filled with new coords
+        openSiteModal(gw, pos.lat, pos.lng);
+      });
+    }
     if (!isHidden) m.addTo(map);
     markers[gw.gateway_id] = m;
   }
@@ -758,7 +847,17 @@ function renderStats(gw, metrics, devData) {
       </div>`;
   }
 
-  document.getElementById('sp-body').innerHTML = `
+  const isAdminUser = currentUser && currentUser.role === 'admin';
+  const siteInfo = gw.site || {};
+  const siteBtn = isAdminUser ? `<button onclick="openSiteModal(window._gwMap['${esc(gw.gateway_id)}'])"
+    style="width:100%;margin-bottom:12px;padding:8px;background:#0d1f3c;border:1px solid #1f6feb;border-radius:7px;color:#58a6ff;cursor:pointer;font-size:.82rem;font-weight:600">
+    🏢 ${siteInfo.site_name ? 'Editar sitio: '+esc(siteInfo.site_name) : 'Asignar información de sitio'}
+  </button>` : (siteInfo.site_name ? `<div style="background:#0d1f3c;border:1px solid #1f3a6e;border-radius:7px;padding:8px 12px;margin-bottom:12px;font-size:.8rem">
+    <div style="font-weight:700;color:#58a6ff;margin-bottom:4px">🏢 ${esc(siteInfo.site_name)}</div>
+    ${siteInfo.address?`<div style="color:#8b949e">📍 ${esc(siteInfo.address)}</div>`:''}
+  </div>` : '');
+
+  document.getElementById('sp-body').innerHTML = siteBtn + `
     <div class="kpi-row">
       <div class="kpi"><div class="kn" style="color:${stateColor}">${stateLabel}</div><div class="kl">Estado</div></div>
       <div class="kpi"><div class="kn">${metrics.total_rx_7d||0}</div><div class="kl">RX 7 días</div></div>
@@ -971,6 +1070,74 @@ function openModal(id)  { document.getElementById(id).classList.add('open'); }
 function closeModal(id) { document.getElementById(id).classList.remove('open'); }
 function setStatus(id, msg, ok) { const el=document.getElementById(id); el.textContent=msg; el.className='modal-status '+(ok?'ok':'err'); }
 function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+
+// ── Site management ───────────────────────────────────────────────────────────
+let siteGw = null;  // gateway being edited
+
+async function openSiteModal(gw, overrideLat, overrideLng) {
+  siteGw = gw;
+  document.getElementById('site-modal-gwid').textContent = `${gw.name}  —  ${gw.gateway_id}`;
+  document.getElementById('site-status').textContent = '';
+  // Load existing site data
+  try {
+    const r = await fetch(`${API}/gateways/${gw.gateway_id}/site`, {headers: authHeaders()});
+    const d = await r.json();
+    document.getElementById('site-name').value    = d.site_name    || '';
+    document.getElementById('site-address').value = d.address      || '';
+    document.getElementById('site-contact').value = d.contact      || '';
+    document.getElementById('site-install').value = d.install_date || '';
+    document.getElementById('site-desc').value    = d.description  || '';
+    document.getElementById('site-notes').value   = d.notes        || '';
+    document.getElementById('site-lat').value  = overrideLat  ?? (d.lat  ?? gw.latitude  ?? '');
+    document.getElementById('site-lng').value  = overrideLng  ?? (d.lng  ?? gw.longitude ?? '');
+    document.getElementById('site-delete-btn').style.display = d.site_name ? 'inline-block' : 'none';
+  } catch(e) {
+    document.getElementById('site-lat').value  = overrideLat  ?? gw.latitude  ?? '';
+    document.getElementById('site-lng').value  = overrideLng  ?? gw.longitude ?? '';
+    document.getElementById('site-delete-btn').style.display = 'none';
+  }
+  openModal('site-modal');
+}
+
+async function saveSite() {
+  if (!siteGw) return;
+  const body = {
+    site_name:    document.getElementById('site-name').value.trim(),
+    address:      document.getElementById('site-address').value.trim(),
+    contact:      document.getElementById('site-contact').value.trim(),
+    install_date: document.getElementById('site-install').value.trim(),
+    description:  document.getElementById('site-desc').value.trim(),
+    notes:        document.getElementById('site-notes').value.trim(),
+    lat: parseFloat(document.getElementById('site-lat').value) || null,
+    lng: parseFloat(document.getElementById('site-lng').value) || null,
+  };
+  setStatus('site-status', 'Guardando…', true);
+  try {
+    const r = await fetch(`${API}/gateways/${siteGw.gateway_id}/site`, {
+      method:'POST', headers: authHeaders(), body: JSON.stringify(body)
+    });
+    const d = await r.json();
+    if (d.ok) {
+      setStatus('site-status', '✓ Sitio guardado', true);
+      // Update local gw object with new coords
+      if (body.lat) siteGw.latitude  = body.lat;
+      if (body.lng) siteGw.longitude = body.lng;
+      siteGw.site = d.site;
+      updateMarker(siteGw);
+      setTimeout(() => closeModal('site-modal'), 1000);
+    } else {
+      setStatus('site-status', d.detail || 'Error', false);
+    }
+  } catch(e) { setStatus('site-status', e.message, false); }
+}
+
+async function deleteSite() {
+  if (!siteGw || !confirm('¿Eliminar la información del sitio?')) return;
+  await fetch(`${API}/gateways/${siteGw.gateway_id}/site`, {method:'DELETE', headers:authHeaders()});
+  siteGw.site = null;
+  updateMarker(siteGw);
+  closeModal('site-modal');
+}
 
 document.querySelectorAll('.modal-overlay').forEach(m=>{
   m.addEventListener('click',e=>{ if(e.target===m) m.classList.remove('open'); });
