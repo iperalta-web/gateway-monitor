@@ -602,6 +602,7 @@ async function fetchAll() {
     if (gR.status === 401) { doLogout(); return; }
     const gData = await gR.json();
     const aData = await aR.json();
+    restoreSites(gData.gateways || []);
     renderGateways(gData.gateways || []);
     renderAlerts(aData.alerts || []);
     checkNewAlerts(aData.alerts || []);
@@ -1079,6 +1080,34 @@ function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').re
 
 // ── Site management ───────────────────────────────────────────────────────────
 let siteGw = null;  // gateway being edited
+const resynced = new Set();
+
+function getSiteBackup() {
+  try { return JSON.parse(localStorage.getItem('gw_sites_backup') || '{}'); } catch(e) { return {}; }
+}
+function setSiteBackup(obj) {
+  try { localStorage.setItem('gw_sites_backup', JSON.stringify(obj)); } catch(e) {}
+}
+
+// If the server lost its sites (ephemeral disk), re-apply from browser backup and re-upload
+function restoreSites(gws) {
+  const backup = getSiteBackup();
+  const isAdmin = currentUser && currentUser.role === 'admin';
+  gws.forEach(gw => {
+    const s = backup[gw.gateway_id];
+    if (!s || gw.site) return;
+    if (s.lat != null) gw.latitude  = s.lat;
+    if (s.lng != null) gw.longitude = s.lng;
+    gw.site = s;
+    if (isAdmin && !resynced.has(gw.gateway_id)) {
+      resynced.add(gw.gateway_id);
+      const { updated_at, updated_by, ...body } = s;
+      fetch(API + '/gateways/' + gw.gateway_id + '/site', {
+        method: 'POST', headers: authHeaders(), body: JSON.stringify(body)
+      }).catch(() => resynced.delete(gw.gateway_id));
+    }
+  });
+}
 
 async function openSiteModal(gw, overrideLat, overrideLng) {
   if (!gw) { alert('Error: no se pudo identificar el gateway. Recarga la página.'); return; }
@@ -1142,7 +1171,9 @@ async function saveSite() {
       if (body.lat) siteGw.latitude  = body.lat;
       if (body.lng) siteGw.longitude = body.lng;
       siteGw.site = d.site;
+      const bk = getSiteBackup(); bk[siteGw.gateway_id] = d.site; setSiteBackup(bk);
       updateMarker(siteGw);
+      redrawAllCoverage();
       setTimeout(() => closeModal('site-modal'), 1000);
     } else {
       setStatus('site-status', d.detail || 'Error', false);
@@ -1154,6 +1185,7 @@ async function deleteSite() {
   if (!siteGw || !confirm('¿Eliminar la información del sitio?')) return;
   await fetch(`${API}/gateways/${siteGw.gateway_id}/site`, {method:'DELETE', headers:authHeaders()});
   siteGw.site = null;
+  const bk = getSiteBackup(); delete bk[siteGw.gateway_id]; setSiteBackup(bk);
   updateMarker(siteGw);
   closeModal('site-modal');
 }

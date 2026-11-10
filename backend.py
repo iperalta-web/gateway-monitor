@@ -325,7 +325,7 @@ def _parse_ts_raw(raw) -> str | None:
 
 # ─── Site overrides (custom location + metadata per gateway) ─────────────────
 
-SITES_FILE = os.path.join(BASE_DIR, "sites.json")
+SITES_FILE = os.environ.get("SITES_FILE", os.path.join(BASE_DIR, "sites.json"))
 _sites_lock = threading.Lock()
 
 def _load_sites() -> dict:
