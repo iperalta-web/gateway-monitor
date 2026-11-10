@@ -356,6 +356,15 @@ main { overflow: hidden; position: relative; }
     <label>De (remitente)</label><input type="email" id="email-from" placeholder="alertas@dominio.com"/>
     <label>Para (separar con coma)</label><input type="text" id="email-to" placeholder="iperalta@iotnet.mx"/>
     <div class="modal-status" id="email-status"></div>
+
+    <hr style="border-color:#30363d;margin:18px 0 14px">
+    <div style="font-size:0.85rem;font-weight:600;margin-bottom:8px;color:#8b949e">📊 REPORTE AUTOMÁTICO DE ESTATUS</div>
+    <div style="font-size:.78rem;color:#6e7681;margin-bottom:10px">
+      Se envía automáticamente a los correos de arriba todos los días a las <strong style="color:#e1e4e8">7:00 am</strong> y <strong style="color:#e1e4e8">4:30 pm</strong> (hora CDMX), con el estatus de gateways y dispositivos activos por proyecto.
+    </div>
+    <button class="btn-sm" onclick="testReport()" style="width:100%">📊 Enviar reporte de prueba ahora</button>
+    <div class="modal-status" id="report-status"></div>
+
     <div class="modal-footer">
       <button class="btn-sm" onclick="closeModal('email-modal')">Cancelar</button>
       <button class="btn-sm" onclick="testEmail()">Enviar prueba</button>
@@ -1017,6 +1026,17 @@ async function testEmail() {
   const d=await r.json();
   if(r.ok) setStatus('email-status','✓ '+d.message,true);
   else setStatus('email-status',d.detail||'Error',false);
+}
+
+async function testReport() {
+  await saveEmail();
+  setStatus('report-status','Generando y enviando reporte...',true);
+  try {
+    const r = await fetch(`${API}/reports/test`,{method:'POST',headers:authHeaders()});
+    const d = await r.json();
+    if(r.ok) setStatus('report-status','✓ '+d.message,true);
+    else setStatus('report-status', d.detail||'Error', false);
+  } catch(e) { setStatus('report-status', e.message, false); }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

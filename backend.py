@@ -16,6 +16,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from zoneinfo import ZoneInfo
 
 import requests as http_requests
 from fastapi import FastAPI, HTTPException, Depends
@@ -452,6 +453,146 @@ def send_email_alert(alert: dict):
     except Exception as e:
         log.error(f"Error enviando email: {e}")
 
+# ─── Status report (scheduled + manual) ───────────────────────────────────────
+
+MX_TZ = ZoneInfo("America/Mexico_City")
+REPORT_TIMES = [(7, 0), (16, 30)]   # 7:00 am y 4:30 pm hora CDMX
+_last_report_sent: dict = {}        # { "07:00": "2026-11-10", ... }
+_report_lock = threading.Lock()
+
+def generate_status_report() -> dict:
+    with _lock:
+        gws = [dict(g) for g in state["gateways"]]
+
+    with _sites_lock:
+        for g in gws:
+            site = gateway_sites.get(g["gateway_id"])
+            if site: g["site_name"] = site.get("site_name", "")
+
+    total   = len(gws)
+    online  = sum(1 for g in gws if g["state"] == "ONLINE")
+    offline = sum(1 for g in gws if g["state"] == "OFFLINE")
+    never   = sum(1 for g in gws if g["state"] == "NEVER_SEEN")
+    offline_list = [g for g in gws if g["state"] == "OFFLINE"]
+
+    try:
+        devices = get_all_devices()
+    except Exception as e:
+        log.warning(f"Reporte: no se pudieron obtener dispositivos: {e}")
+        devices = []
+
+    now = datetime.now(timezone.utc)
+    by_project: dict = {}
+    for d in devices:
+        proj = d.get("application_name") or "Sin proyecto"
+        p = by_project.setdefault(proj, {"total": 0, "active_24h": 0})
+        p["total"] += 1
+        ls = d.get("last_seen_at")
+        if ls:
+            try:
+                if (now - datetime.fromisoformat(ls)).total_seconds() < 86400:
+                    p["active_24h"] += 1
+            except Exception:
+                pass
+
+    return {
+        "generated_at": now.isoformat(),
+        "gateways": {"total": total, "online": online, "offline": offline,
+                     "never_seen": never, "offline_list": offline_list},
+        "devices": {"total": len(devices), "by_project": by_project},
+    }
+
+def _report_html(report: dict) -> str:
+    gw = report["gateways"]; dv = report["devices"]
+    now_mx = datetime.now(MX_TZ).strftime("%d/%m/%Y %H:%M")
+    offline_rows = "".join(
+        f"<tr><td style='padding:5px 8px;color:#f85149'>🔴 {g['name']}</td>"
+        f"<td style='padding:5px 8px;color:#8b949e;font-family:monospace;font-size:.85em'>{g['gateway_id']}</td>"
+        f"<td style='padding:5px 8px;color:#8b949e'>{g.get('site_name') or '—'}</td></tr>"
+        for g in gw["offline_list"]
+    ) or "<tr><td style='padding:6px 8px;color:#56d364' colspan='3'>✓ Todos los gateways en línea</td></tr>"
+
+    project_rows = "".join(
+        f"<tr><td style='padding:5px 8px'>{proj}</td>"
+        f"<td style='padding:5px 8px;text-align:center'>{p['active_24h']}</td>"
+        f"<td style='padding:5px 8px;text-align:center;color:#8b949e'>{p['total']}</td></tr>"
+        for proj, p in sorted(dv["by_project"].items(), key=lambda x: -x[1]["active_24h"])
+    ) or "<tr><td style='padding:6px 8px;color:#8b949e' colspan='3'>Sin dispositivos registrados</td></tr>"
+
+    return f"""<html><body style="font-family:sans-serif;background:#0f1117;color:#e1e4e8;padding:24px">
+      <div style="max-width:560px;margin:auto;background:#161b22;border:1px solid #30363d;border-radius:10px;overflow:hidden">
+        <div style="background:#0d1f3c;border-bottom:1px solid #1f6feb;padding:16px 24px">
+          <h2 style="margin:0;color:#58a6ff">📊 Reporte de Estatus — Gateway Monitor</h2>
+          <div style="font-size:.85em;color:#8b949e;margin-top:4px">{now_mx} (hora CDMX)</div>
+        </div>
+        <div style="padding:22px 24px">
+          <div style="display:flex;gap:10px;margin-bottom:18px">
+            <div style="flex:1;background:#0d1117;border:1px solid #30363d;border-radius:7px;padding:10px;text-align:center">
+              <div style="font-size:1.4em;font-weight:700;color:#58a6ff">{gw['total']}</div><div style="font-size:.75em;color:#8b949e">Gateways</div></div>
+            <div style="flex:1;background:#0d1117;border:1px solid #30363d;border-radius:7px;padding:10px;text-align:center">
+              <div style="font-size:1.4em;font-weight:700;color:#56d364">{gw['online']}</div><div style="font-size:.75em;color:#8b949e">En línea</div></div>
+            <div style="flex:1;background:#0d1117;border:1px solid #30363d;border-radius:7px;padding:10px;text-align:center">
+              <div style="font-size:1.4em;font-weight:700;color:#f85149">{gw['offline']}</div><div style="font-size:.75em;color:#8b949e">Offline</div></div>
+            <div style="flex:1;background:#0d1117;border:1px solid #30363d;border-radius:7px;padding:10px;text-align:center">
+              <div style="font-size:1.4em;font-weight:700;color:#6e7681">{gw['never_seen']}</div><div style="font-size:.75em;color:#8b949e">Sin datos</div></div>
+          </div>
+
+          <h3 style="font-size:.95em;color:#8b949e;margin:0 0 8px">Gateways desconectados</h3>
+          <table style="width:100%;border-collapse:collapse;margin-bottom:20px;font-size:.9em">{offline_rows}</table>
+
+          <h3 style="font-size:.95em;color:#8b949e;margin:0 0 8px">Dispositivos activos por proyecto (últimas 24h)</h3>
+          <table style="width:100%;border-collapse:collapse;font-size:.9em">
+            <tr style="border-bottom:1px solid #30363d"><th style="text-align:left;padding:5px 8px;color:#6e7681;font-size:.8em">Proyecto</th>
+              <th style="padding:5px 8px;color:#6e7681;font-size:.8em">Activos 24h</th><th style="padding:5px 8px;color:#6e7681;font-size:.8em">Total</th></tr>
+            {project_rows}
+          </table>
+          <div style="margin-top:16px;padding:10px 12px;background:#0d1117;border-radius:6px;font-size:.8em;color:#8b949e">
+            Total dispositivos registrados en el tenant: <strong style="color:#e1e4e8">{dv['total']}</strong>
+          </div>
+        </div>
+      </div></body></html>"""
+
+def send_status_report_email():
+    if not all([EMAIL_FROM, EMAIL_TO, SMTP_USER, SMTP_PASSWORD]):
+        log.warning("Reporte programado: email no configurado, se omite el envío")
+        return
+    try:
+        report = generate_status_report()
+        gw = report["gateways"]
+        subject = f"📊 Reporte Gateway Monitor — {gw['online']}/{gw['total']} en línea — {datetime.now(MX_TZ).strftime('%H:%M')}"
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = subject
+        msg["From"] = EMAIL_FROM
+        msg["To"]   = EMAIL_TO
+        plain = (f"Gateways: {gw['online']}/{gw['total']} en línea, {gw['offline']} offline, {gw['never_seen']} sin datos.\n"
+                 f"Dispositivos totales: {report['devices']['total']}")
+        msg.attach(MIMEText(plain, "plain"))
+        msg.attach(MIMEText(_report_html(report), "html"))
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as smtp:
+            smtp.ehlo(); smtp.starttls()
+            smtp.login(SMTP_USER, SMTP_PASSWORD)
+            smtp.sendmail(EMAIL_FROM, EMAIL_TO.split(","), msg.as_string())
+        log.info(f"Reporte de estatus enviado: {subject}")
+    except Exception as e:
+        log.error(f"Error enviando reporte de estatus: {e}")
+
+def report_scheduler():
+    while True:
+        try:
+            now_mx = datetime.now(MX_TZ)
+            today = now_mx.strftime("%Y-%m-%d")
+            for h, m in REPORT_TIMES:
+                key = f"{h:02d}:{m:02d}"
+                with _report_lock:
+                    already_sent = _last_report_sent.get(key) == today
+                if now_mx.hour == h and now_mx.minute == m and not already_sent:
+                    with _report_lock:
+                        _last_report_sent[key] = today
+                    send_status_report_email()
+        except Exception as e:
+            log.error(f"Report scheduler error: {e}")
+        time.sleep(20)
+
 # ─── Polling loop ──────────────────────────────────────────────────────────────
 
 def poll():
@@ -495,6 +636,9 @@ async def lifespan(app: FastAPI):
     t = threading.Thread(target=poll, daemon=True)
     t.start()
     log.info("Polling thread started")
+    r = threading.Thread(target=report_scheduler, daemon=True)
+    r.start()
+    log.info("Report scheduler started (07:00 y 16:30 hora CDMX)")
     log.info(f"Admin user: {ADMIN_USER}")
     yield
 
@@ -660,6 +804,29 @@ def api_test_email(user=Depends(require_admin)):
         return {"ok": True, "message": f"Email enviado a {EMAIL_TO}"}
     except Exception as e:
         raise HTTPException(500, str(e))
+
+# ─── Status reports (scheduled 07:00 / 16:30 CDMX) ────────────────────────────
+
+@app.get("/reports/status")
+def api_report_preview(user=Depends(require_auth)):
+    return generate_status_report()
+
+@app.post("/reports/test")
+def api_report_test(user=Depends(require_admin)):
+    if not all([EMAIL_FROM, EMAIL_TO, SMTP_USER, SMTP_PASSWORD]):
+        raise HTTPException(400, "Email no configurado")
+    try:
+        send_status_report_email()
+        return {"ok": True, "message": f"Reporte enviado a {EMAIL_TO}"}
+    except Exception as e:
+        raise HTTPException(500, str(e))
+
+@app.get("/reports/schedule")
+def api_report_schedule(user=Depends(require_auth)):
+    with _report_lock:
+        sent = dict(_last_report_sent)
+    return {"times": [f"{h:02d}:{m:02d}" for h, m in REPORT_TIMES],
+            "timezone": "America/Mexico_City", "last_sent": sent}
 
 # ─── Stats endpoints ─────────────────────────────────────────────────────────
 
