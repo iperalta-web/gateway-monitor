@@ -25,6 +25,13 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 
+try:  # cobertura LoRa con terreno; si faltan numpy/rasterio el monitor sigue funcionando
+    import lora_coverage
+    COVERAGE_IMPORT_ERROR = None
+except Exception as _e:
+    lora_coverage = None
+    COVERAGE_IMPORT_ERROR = str(_e)
+
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("gw-monitor")
 
@@ -895,6 +902,51 @@ def api_delete_site(gateway_id: str, user=Depends(require_admin)):
         gateway_sites.pop(gateway_id, None)
         _save_sites(gateway_sites)
     return {"ok": True}
+
+# ─── Cobertura LoRa con terreno ───────────────────────────────────────────────
+
+class CoverageBody(BaseModel):
+    lat: float
+    lon: float
+    params: dict = {}
+
+class LinkBody(BaseModel):
+    gw_lat:  float
+    gw_lon:  float
+    dev_lat: float
+    dev_lon: float
+    params:  dict = {}
+
+def _coverage_module():
+    if lora_coverage is None:
+        raise HTTPException(503, f"El módulo de cobertura no está disponible en el servidor: {COVERAGE_IMPORT_ERROR}")
+    return lora_coverage
+
+def _coverage_call(what: str, fn, *args):
+    lc = _coverage_module()
+    try:
+        return fn(*args)
+    except lc.CoverageError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        log.exception(f"Falló el cálculo de {what}")
+        raise HTTPException(502, f"No se pudo calcular {what}: {e}")
+
+@app.get("/coverage/options")
+def api_coverage_options(user=Depends(require_auth)):
+    return _coverage_module().options()
+
+@app.post("/coverage/calc")
+def api_coverage_calc(body: CoverageBody, user=Depends(require_auth)):
+    lc = _coverage_module()
+    res = _coverage_call("la cobertura", lc.compute_coverage, body.lat, body.lon, body.params)
+    log.info(f"Cobertura LoRa calculada por {user['username']}: {res.get('segundos')} s, caché={res.get('cache')}")
+    return res
+
+@app.post("/coverage/link")
+def api_coverage_link(body: LinkBody, user=Depends(require_auth)):
+    lc = _coverage_module()
+    return _coverage_call("el enlace", lc.analyze_link, body.gw_lat, body.gw_lon, body.dev_lat, body.dev_lon, body.params)
 
 # ─── Static ────────────────────────────────────────────────────────────────────
 

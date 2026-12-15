@@ -4,3 +4,5 @@ __pycache__/
 .env
 *.log
 .DS_Store
+dem_cache/
+coverage_cache/

@@ -120,7 +120,7 @@ header {
 .btn-clear:hover { color: #f85149; }
 
 /* ── Map ── */
-main { overflow: hidden; position: relative; }
+main { overflow: hidden; overflow: clip; position: relative; }  /* clip: los paneles ocultos no desplazan el mapa */
 #map { position: absolute; inset: 0; height: 100%; width: 100%; }
 
 /* ── Modals ── */
@@ -217,6 +217,37 @@ main { overflow: hidden; position: relative; }
 .site-badge .sb-label { color:#6e7681; min-width:60px; }
 .site-badge .sb-val { color:#e1e4e8; }
 
+/* ── Panel de cobertura LoRa (terreno) ── */
+#cov-panel {
+  position: absolute; top: 0; right: 0; bottom: 0; width: 390px; max-width: 100%;
+  background: #0d1117; border-left: 1px solid #30363d;
+  transform: translateX(100%); transition: transform .25s ease;
+  z-index: 510; display: flex; flex-direction: column; overflow: hidden;
+}
+#cov-panel.open { transform: translateX(0); }
+.cov-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px 10px; }
+.cov-field label { font-size: .7rem; color: #8b949e; margin-bottom: 3px; }
+.cov-field input, .cov-field select {
+  width: 100%; padding: 6px 8px; background: #161b22; border: 1px solid #30363d;
+  border-radius: 6px; color: #e1e4e8; font-size: .8rem; margin: 0; outline: none;
+}
+.cov-field input:focus, .cov-field select:focus { border-color: #58a6ff; }
+.cov-hint { font-size: .68rem; color: #6e7681; margin-top: 3px; line-height: 1.4; }
+.cov-actions { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; }
+.cov-table { width: 100%; border-collapse: collapse; font-size: .74rem; margin-top: 6px; }
+.cov-table th { text-align: left; color: #6e7681; font-weight: 600; padding: 4px 5px; border-bottom: 1px solid #30363d; font-size: .64rem; text-transform: uppercase; }
+.cov-table td { padding: 5px; border-bottom: 1px solid #21262d; }
+.cov-sw { display: inline-block; width: 11px; height: 11px; border-radius: 3px; vertical-align: middle; margin-right: 5px; }
+.cov-verdict { display: inline-block; padding: 3px 10px; border-radius: 12px; font-size: .74rem; font-weight: 700; }
+.cov-note { font-size: .72rem; color: #8b949e; line-height: 1.5; margin-top: 4px; }
+ul.cov-note { padding-left: 14px; }
+ul.cov-note li { margin: 3px 0; }
+.cov-busy { color: #58a6ff; font-size: .8rem; padding: 10px 0; line-height: 1.4; }
+.cov-err  { color: #f85149; font-size: .8rem; padding: 10px 0; line-height: 1.4; }
+details.cov-details summary { cursor: pointer; font-size: .74rem; color: #8b949e; margin: 12px 0 2px; }
+.cov-overlay { image-rendering: pixelated; }
+#cov-panel .kpi .kn { font-size: 1.15rem; }
+
 /* ── Scrollbar ── */
 ::-webkit-scrollbar{width:5px} ::-webkit-scrollbar-track{background:transparent} ::-webkit-scrollbar-thumb{background:#30363d;border-radius:3px}
 .leaflet-popup-content-wrapper{background:#161b22;color:#e1e4e8;border:1px solid #30363d}
@@ -266,6 +297,7 @@ main { overflow: hidden; position: relative; }
           oninput="updateCoverageOpacity(this.value)"/>
         <span id="opacity-label" style="min-width:26px;color:#a371f7;font-weight:600">50%</span>
       </div>
+      <button class="btn-sm" onclick="openCoverage()" style="border-color:#6e40c9;color:#d2a8ff">📡 Cobertura LoRa</button>
       <button class="btn-sm" id="btn-admin" onclick="openAdmin()" style="display:none">👥 Usuarios</button>
       <button class="btn-sm" onclick="openEmail()">📧 Email</button>
       <button class="btn-sm" onclick="doLogout()">Salir</button>
@@ -308,6 +340,65 @@ main { overflow: hidden; position: relative; }
         </div>
         <div class="sp-body" id="sp-body">
           <div style="color:#6e7681;font-size:.82rem;text-align:center;padding:20px">Cargando…</div>
+        </div>
+      </div>
+
+      <!-- Panel de cobertura LoRa con terreno real -->
+      <div id="cov-panel">
+        <button class="stats-close" onclick="closeCoverage()">✕</button>
+        <div class="sp-header">
+          <div class="sp-title">📡 Cobertura LoRaWAN con terreno</div>
+          <div class="sp-sub" style="font-family:inherit">Kerlink −141 dBm · antena 5 dBi · LMR195 1 m</div>
+        </div>
+        <div class="sp-body">
+          <div class="sp-section-title">Sitio del gateway</div>
+          <div class="cov-field" style="margin-bottom:7px">
+            <label>Gateway</label>
+            <select id="cov-gw" onchange="covSelectGw(this.value)"></select>
+          </div>
+          <div class="cov-grid">
+            <div class="cov-field"><label>Latitud</label><input type="number" step="0.000001" id="cov-lat" placeholder="19.4326"></div>
+            <div class="cov-field"><label>Longitud</label><input type="number" step="0.000001" id="cov-lon" placeholder="-99.1332"></div>
+          </div>
+          <div class="cov-actions">
+            <button class="btn-sm" onclick="covStartPick('site')">📍 Elegir en el mapa</button>
+          </div>
+
+          <div class="sp-section-title">Gateway y antena</div>
+          <div class="cov-grid">
+            <div class="cov-field"><label>Altura de antena (m)</label><input type="number" step="1" id="cov-h_gw"></div>
+            <div class="cov-field"><label>Ganancia antena (dBi)</label><input type="number" step="0.5" id="cov-g_gw_dbi"></div>
+            <div class="cov-field"><label>Pérdida de cable (dB)</label><input type="number" step="0.1" id="cov-l_cable_db"></div>
+            <div class="cov-field"><label>Sensibilidad SF12 (dBm)</label><input type="number" step="0.5" id="cov-sens_sf12_dbm"></div>
+            <div class="cov-field"><label>Frecuencia (MHz)</label><input type="number" step="1" id="cov-freq_mhz"></div>
+            <div class="cov-field"><label>Plan de frecuencias</label><select id="cov-region"></select></div>
+          </div>
+
+          <div class="sp-section-title">Dispositivo</div>
+          <div class="cov-grid">
+            <div class="cov-field"><label>Potencia PIRE (dBm)</label><input type="number" step="1" id="cov-dev_eirp_dbm"></div>
+            <div class="cov-field"><label>Altura (m)</label><input type="number" step="0.5" id="cov-h_dev"></div>
+            <div class="cov-field" style="grid-column:1/-1"><label>Ubicación</label><select id="cov-dev_loc"></select></div>
+          </div>
+
+          <div class="sp-section-title">Modelo</div>
+          <div class="cov-grid">
+            <div class="cov-field" style="grid-column:1/-1"><label>Entorno</label><select id="cov-env"></select></div>
+            <div class="cov-field"><label>Margen de reserva (dB)</label><input type="number" step="1" id="cov-fade_margin_db"></div>
+            <div class="cov-field"><label>Radio de análisis (km)</label><input type="number" step="1" id="cov-radius_km"></div>
+          </div>
+
+          <div class="cov-actions">
+            <button class="btn-primary" style="flex:1" id="cov-run" onclick="runCoverage()">Calcular cobertura</button>
+          </div>
+          <div class="cov-actions">
+            <button class="btn-sm" style="flex:1" onclick="covStartPick('link')">🔗 Analizar enlace a un punto</button>
+            <button class="btn-sm" onclick="covClear()" title="Quitar la cobertura calculada del mapa">🧹 Quitar</button>
+            <button class="btn-sm" onclick="covResetDefaults()" title="Volver a los valores del datasheet">↺</button>
+          </div>
+          <div id="cov-msg"></div>
+          <div id="cov-result"></div>
+          <div id="cov-link"></div>
         </div>
       </div>
     </main>
@@ -692,6 +783,7 @@ function buildPopup(gw, lat, lng) {
   }
   const _gwIdSafe = gw.gateway_id.replace(/'/g, "\\'");
   const editBtn = isAdmin ? `<div style="margin-top:7px"><button onclick="openSiteModal(window._gwMap['${_gwIdSafe}'])" style="background:#1f6feb;border:none;color:#fff;border-radius:5px;padding:4px 10px;font-size:.75em;cursor:pointer;width:100%">🏢 ${site.site_name ? 'Editar sitio' : 'Asignar sitio'}</button></div>` : '';
+  const covBtn  = `<div style="margin-top:5px"><button onclick="openCoverage(window._gwMap['${_gwIdSafe}'], true)" style="background:#6e40c9;border:none;color:#fff;border-radius:5px;padding:4px 10px;font-size:.75em;cursor:pointer;width:100%">📡 Calcular cobertura real</button></div>`;
   const dragTip = isAdmin ? `<div style="font-size:.68em;color:#6e7681;margin-top:3px">↖️ Arrastra el marcador para moverlo</div>` : '';
   return `
     <div style="font-weight:700;font-size:.95em">${esc(gw.name)}</div>
@@ -700,7 +792,7 @@ function buildPopup(gw, lat, lng) {
     <div style="font-size:.75em;color:#8b949e;margin-top:3px">📍 ${lat.toFixed(5)}, ${lng.toFixed(5)}</div>
     <div style="font-size:.75em;color:#8b949e;margin-top:2px">📡 Cobertura aprox. ~${kmLabel} km</div>
     ${gw.last_seen_at?`<div style="font-size:.73em;color:#6e7681;margin-top:3px">Visto: ${new Date(gw.last_seen_at).toLocaleString('es-MX')}</div>`:''}
-    ${siteHtml}${editBtn}${dragTip}`;
+    ${siteHtml}${editBtn}${covBtn}${dragTip}`;
 }
 
 // Global map of gw_id → gw object for popup button callbacks
@@ -747,7 +839,8 @@ function updateMarker(gw) {
     coveragePolygons[gw.gateway_id].forEach(l => l.remove());
     delete coveragePolygons[gw.gateway_id];
   }
-  if (!isHidden) {
+  // (si este gateway ya tiene cobertura calculada con terreno, no se dibuja la estimada)
+  if (!isHidden && !covIsShowing(gw.gateway_id)) {
     const layers = buildCoverageZones(gw, coverageRadius);
     if (layers.length) {
       layers.forEach(l => l.addTo(map));
@@ -775,6 +868,7 @@ function closeStats() {
 }
 
 async function openStats(gw) {
+  closeCoverage();
   statsGw = gw;
   document.getElementById('sp-gw-name').textContent = gw.name;
   document.getElementById('sp-gw-id').textContent   = gw.gateway_id;
@@ -873,7 +967,15 @@ function renderStats(gw, metrics, devData) {
           </div>`
         : '');
 
-  document.getElementById('sp-body').innerHTML = siteBtn + `
+  const hasCoords = (parseFloat(gw.latitude)||0) || (parseFloat(gw.longitude)||0);
+  const covBtn = hasCoords
+    ? `<button onclick="openCoverage(window._statsGw, true)"
+        style="width:100%;margin-bottom:12px;padding:8px;background:#1d1030;border:1px solid #6e40c9;border-radius:7px;color:#d2a8ff;cursor:pointer;font-size:.82rem;font-weight:600">
+        📡 Calcular cobertura real (terreno)
+      </button>`
+    : '';
+
+  document.getElementById('sp-body').innerHTML = siteBtn + covBtn + `
     <div class="kpi-row">
       <div class="kpi"><div class="kn" style="color:${stateColor}">${stateLabel}</div><div class="kl">Estado</div></div>
       <div class="kpi"><div class="kn">${metrics.total_rx_7d||0}</div><div class="kl">RX 7 días</div></div>
@@ -1061,6 +1163,7 @@ function updateCoverageOpacity(val) {
   coverageOpacity = parseInt(val) / 10;
   localStorage.setItem('gw_coverage_opacity', coverageOpacity);
   document.getElementById('opacity-label').textContent = (parseInt(val)*10) + '%';
+  if (cov.overlay) cov.overlay.setOpacity(covOverlayOpacity());
   redrawAllCoverage();
 }
 
@@ -1072,8 +1175,14 @@ function toggleGateway(gwId, show) {
   if (markers[gwId]) {
     if (show) markers[gwId].addTo(map); else markers[gwId].remove();
   }
+  // Cobertura calculada con terreno de este gateway
+  if (cov.gwId === gwId) {
+    [cov.overlay, cov.siteMarker].forEach(l => { if (l) { if (show) l.addTo(map); else l.remove(); } });
+  }
   // Show/hide coverage
-  if (show) {
+  if (show && covIsShowing(gwId)) {
+    // ya se muestra la cobertura calculada; no se dibuja la estimada
+  } else if (show) {
     // Rebuild coverage if needed
     if (!coveragePolygons[gwId]) {
       const gws = document.getElementById('gw-list').__gws || [];
@@ -1216,6 +1325,648 @@ document.querySelectorAll('.modal-overlay').forEach(m=>{
 document.addEventListener('keydown', e=>{
   if (e.key==='Enter' && document.getElementById('login-page').style.display!=='none') doLogin();
 });
+
+// ── Cobertura LoRa con terreno real ───────────────────────────────────────────
+const COV_FIELDS  = ['h_gw','g_gw_dbi','l_cable_db','sens_sf12_dbm','freq_mhz','region',
+                     'dev_eirp_dbm','h_dev','dev_loc','env','fade_margin_db','radius_km'];
+const COV_SELECTS = {region: 'regiones', env: 'entornos', dev_loc: 'ubicaciones'};
+const cov = {opts: null, overlay: null, siteMarker: null, gwId: null, result: null,
+             pick: null, linkLayers: [], links: [], busy: false};
+
+function covIsShowing(gwId) { return !!(cov.overlay && cov.gwId && cov.gwId === gwId); }
+function covOverlayOpacity() { return Math.min(0.9, 0.3 + 0.55 * coverageOpacity); }
+function covSavedParams() { try { return JSON.parse(localStorage.getItem('gw_cov_params') || '{}'); } catch(e) { return {}; } }
+
+function covMsg(html, isErr) {
+  document.getElementById('cov-msg').innerHTML = html ? `<div class="${isErr ? 'cov-err' : 'cov-busy'}">${html}</div>` : '';
+}
+
+async function covPost(path, body) {
+  const r = await fetch(API + path, {method: 'POST', headers: authHeaders(), body: JSON.stringify(body)});
+  let d = null; try { d = await r.json(); } catch(e) {}
+  if (r.status === 401) { doLogout(); throw new Error('La sesión expiró'); }
+  if (!r.ok) throw new Error((d && d.detail) ? (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)) : ('HTTP ' + r.status));
+  return d;
+}
+
+async function covLoadOptions() {
+  if (cov.opts) return cov.opts;
+  const r = await fetch(`${API}/coverage/options`, {headers: authHeaders()});
+  let d = null; try { d = await r.json(); } catch(e) {}
+  if (!r.ok) throw new Error((d && d.detail) || ('HTTP ' + r.status));
+  cov.opts = d;
+  for (const [field, key] of Object.entries(COV_SELECTS)) {
+    document.getElementById('cov-' + field).innerHTML =
+      Object.entries(d[key]).map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('');
+  }
+  covApplyParams(Object.assign({}, d.defaults, covSavedParams()));
+  return d;
+}
+
+function covApplyParams(p) {
+  COV_FIELDS.forEach(f => { const el = document.getElementById('cov-' + f); if (el && p[f] != null) el.value = p[f]; });
+}
+
+function covReadParams() {
+  const p = {};
+  COV_FIELDS.forEach(f => {
+    const el = document.getElementById('cov-' + f);
+    p[f] = el.tagName === 'SELECT' ? el.value : parseFloat(el.value);
+  });
+  return p;
+}
+
+function covResetDefaults() {
+  if (!cov.opts) return;
+  localStorage.removeItem('gw_cov_params');
+  covApplyParams(cov.opts.defaults);
+  covMsg('Valores del datasheet restaurados.');
+}
+
+function covGateways() {
+  return (document.getElementById('gw-list').__gws || [])
+    .filter(g => (parseFloat(g.latitude)||0) || (parseFloat(g.longitude)||0));
+}
+
+function covFillGwSelect(selectedId) {
+  const gws = covGateways();
+  const sel = document.getElementById('cov-gw');
+  sel.innerHTML = '<option value="">— Coordenada manual —</option>' +
+    gws.map(g => `<option value="${esc(g.gateway_id)}">${esc(g.name)} · ${esc(g.gateway_id)}</option>`).join('');
+  sel.value = (selectedId && gws.some(g => g.gateway_id === selectedId)) ? selectedId : '';
+}
+
+function covSelectGw(id) {
+  const gw = covGateways().find(g => g.gateway_id === id);
+  if (!gw) return;
+  document.getElementById('cov-lat').value = (+gw.latitude).toFixed(6);
+  document.getElementById('cov-lon').value = (+gw.longitude).toFixed(6);
+}
+
+async function openCoverage(gw, autorun) {
+  if (gw) map.closePopup();
+  closeStats();
+  document.getElementById('cov-panel').classList.add('open');
+  covFillGwSelect(gw ? gw.gateway_id : (cov.gwId || document.getElementById('cov-gw').value));
+  if (gw) covSelectGw(gw.gateway_id);
+  try { await covLoadOptions(); }
+  catch(e) { covMsg('❌ No se pudo cargar el módulo de cobertura: ' + esc(e.message), true); return; }
+  if (!cov.opts.disponible) {
+    covMsg('❌ El servidor no tiene el lector de terreno instalado (rasterio): ' + esc(cov.opts.error || ''), true);
+    return;
+  }
+  if (gw && autorun) runCoverage();
+}
+
+function closeCoverage() {
+  document.getElementById('cov-panel').classList.remove('open');
+  covStopPick();
+}
+
+async function runCoverage() {
+  if (cov.busy) return;
+  const lat = parseFloat(document.getElementById('cov-lat').value);
+  const lon = parseFloat(document.getElementById('cov-lon').value);
+  if (!isFinite(lat) || !isFinite(lon)) {
+    covMsg('Indica la coordenada del sitio: elige un gateway, escríbela o márcala en el mapa.', true); return;
+  }
+  const params = covReadParams();
+  localStorage.setItem('gw_cov_params', JSON.stringify(params));
+  cov.busy = true;
+  const btn = document.getElementById('cov-run');
+  btn.disabled = true; btn.textContent = 'Calculando…';
+  covMsg('⏳ Calculando con el terreno real… La primera vez en una zona se descarga el modelo de elevación y puede tardar de 10 a 40 s.');
+  try {
+    const res = await covPost('/coverage/calc', {lat, lon, params});
+    cov.result = res;
+    cov.gwId = document.getElementById('cov-gw').value || null;
+    cov.links = [];
+    covClearLink();
+    document.getElementById('cov-link').innerHTML = '';
+    covShow(res);
+    covRender(res);
+    covMsg('');
+  } catch(e) {
+    covMsg('❌ ' + esc(e.message), true);
+  } finally {
+    cov.busy = false; btn.disabled = false; btn.textContent = 'Calcular cobertura';
+  }
+}
+
+function covShow(res) {
+  if (cov.overlay) cov.overlay.remove();
+  if (cov.siteMarker) cov.siteMarker.remove();
+  cov.overlay = L.imageOverlay('data:image/png;base64,' + res.image.png_base64, res.image.bounds,
+    {opacity: covOverlayOpacity(), interactive: false, className: 'cov-overlay'}).addTo(map);
+  cov.siteMarker = L.circleMarker([res.site.lat, res.site.lon],
+    {radius: 6, color: '#fff', weight: 2, fillColor: '#a371f7', fillOpacity: 1})
+    .bindTooltip(`Sitio de cálculo · terreno ${res.site.elev_msnm} m s.n.m. + antena ${res.site.h_gw_m} m`).addTo(map);
+  const reachKm = Math.max(1, ...res.tiers.map(t => t.alcance_max_km || 0));
+  const panel = document.getElementById('cov-panel');
+  const panelW = panel.classList.contains('open') ? panel.offsetWidth : 0;
+  map.fitBounds(L.latLng(res.site.lat, res.site.lon).toBounds(reachKm * 2200),
+    {paddingTopLeft: [20, 20], paddingBottomRight: [panelW + 20, 20]});
+  updateLegend(res.tiers);
+  redrawAllCoverage();   // quita la cobertura estimada del gateway calculado
+}
+
+function covClear() {
+  if (cov.overlay) { cov.overlay.remove(); cov.overlay = null; }
+  if (cov.siteMarker) { cov.siteMarker.remove(); cov.siteMarker = null; }
+  covClearLink();
+  cov.result = null; cov.gwId = null; cov.links = [];
+  document.getElementById('cov-result').innerHTML = '';
+  document.getElementById('cov-link').innerHTML = '';
+  covMsg('');
+  updateLegend(null);
+  redrawAllCoverage();
+}
+
+function updateLegend(tiers) {
+  const body = document.getElementById('legend-body');
+  if (!body) return;
+  const sw = c => `<span style="display:inline-block;width:14px;height:14px;background:${c};border-radius:3px;margin-right:7px;vertical-align:middle"></span>`;
+  const rows = tiers
+    ? tiers.map(t => `<div>${sw(t.color)}${esc(t.name)} <span style="color:#8b949e">· ${esc(t.sf_label)}${t.dr ? ' (' + esc(t.dr) + ')' : ''}</span></div>`)
+    : [['#00cc44','Excelente'],['#2255ff','Buena'],['#8833dd','Regular'],['#ee3311','Límite']].map(([c, l]) => `<div>${sw(c)}${l}</div>`);
+  body.innerHTML = rows.join('') + `<div style="font-size:.64rem;color:#6e7681;line-height:1.35;margin-top:3px">${
+    tiers ? 'Calculada con terreno real<br>(subida, con margen de reserva)' : 'Círculos: estimación visual'}</div>`;
+}
+
+function covRender(res) {
+  const s = res.stats, site = res.site, lb = res.link_budget;
+  const last = res.tiers[res.tiers.length - 1];
+  const rows = res.tiers.map(t => `<tr>
+      <td><span class="cov-sw" style="background:${t.color}"></span>${esc(t.name)}</td>
+      <td>${esc(t.sf_label)}${t.dr ? ' <span style="color:#6e7681">' + esc(t.dr) + '</span>' : ''}</td>
+      <td>${t.area_km2}</td>
+      <td>${t.alcance_tipico_km} / ${t.alcance_max_km}</td></tr>`).join('');
+  const lbRows = lb.por_sf.map(r => `<tr style="${r.permitido ? '' : 'opacity:.4'}">
+      <td>SF${r.sf}${r.dr ? ' · ' + esc(r.dr) : ''}${r.permitido ? '' : ' <span style="font-size:.62rem">(no en subida)</span>'}</td>
+      <td>${r.snr_min_db}</td><td>${r.sens_dbm}</td><td>${r.perdida_max_db}</td></tr>`).join('');
+  const he = site.altura_efectiva_m;
+  document.getElementById('cov-result').innerHTML = `
+    <div class="sp-section-title">Resultado</div>
+    <div class="cov-actions" style="margin:0 0 10px">
+      <button class="btn-sm" style="flex:1;border-color:#238636;color:#56d364" onclick="covReport('download')">📄 Descargar reporte</button>
+      <button class="btn-sm" style="flex:1" onclick="covReport('print')">🖨️ Imprimir / PDF</button>
+    </div>
+    <div class="kpi-row">
+      <div class="kpi"><div class="kn">${s.area_cubierta_km2}</div><div class="kl">km² con cobertura</div></div>
+      <div class="kpi"><div class="kn">${last.alcance_tipico_km}</div><div class="kl">km alcance típico (${esc(last.sf_label)})</div></div>
+      <div class="kpi"><div class="kn">${s.area_con_linea_de_vista_pct}%</div><div class="kl">del área con vista directa</div></div>
+    </div>
+    <table class="cov-table">
+      <tr><th>Zona</th><th>SF</th><th>km²</th><th>Alcance km típico / máx.</th></tr>
+      ${rows}
+    </table>
+    <div class="cov-note">Sitio ${site.lat}, ${site.lon} · terreno ${site.elev_msnm} m s.n.m. · antena a ${site.h_gw_m} m ·
+      altura efectiva ${he.media} m (${he.min}–${he.max} según la dirección)</div>
+    <details class="cov-details"><summary>Presupuesto de enlace (subida)</summary>
+      <div class="cov-note">PIRE del dispositivo ${lb.pire_dispositivo_dbm} dBm + antena ${lb.ganancia_antena_gw_dbi} dBi
+        − cable ${lb.perdida_cable_db} dB − ubicación ${lb.perdida_ubicacion_db} dB − reserva ${lb.margen_reserva_db} dB</div>
+      <table class="cov-table"><tr><th>SF</th><th>SNR mín.</th><th>Sens. dBm</th><th>Pérdida máx. dB</th></tr>${lbRows}</table>
+    </details>
+    <details class="cov-details"><summary>Supuestos del modelo</summary>
+      <ul class="cov-note">${(res.supuestos || []).map(x => '<li>' + esc(x) + '</li>').join('')}</ul>
+    </details>
+    <div class="cov-hint" style="margin-top:8px">${res.cache ? 'Resultado guardado (sin recalcular)' : 'Calculado en ' + res.segundos + ' s'} ·
+      ${s.radiales} radiales, muestra cada ${s.paso_m} m · píxel de ${s.pixel_m} m</div>`;
+}
+
+// ── Enlace punto a punto ──
+function covStartPick(kind) {
+  if (kind === 'link') {
+    const lat = parseFloat(document.getElementById('cov-lat').value);
+    const lon = parseFloat(document.getElementById('cov-lon').value);
+    if (!isFinite(lat) || !isFinite(lon)) { covMsg('Primero indica el sitio del gateway.', true); return; }
+  }
+  cov.pick = kind;
+  map.getContainer().style.cursor = 'crosshair';
+  covMsg(kind === 'site'
+    ? '👆 Haz clic en el mapa para fijar el sitio del gateway (Esc para cancelar).'
+    : '👆 Haz clic en el mapa donde estaría el dispositivo (Esc para cancelar).');
+}
+
+function covStopPick() {
+  cov.pick = null;
+  map.getContainer().style.cursor = '';
+}
+
+map.on('click', e => {
+  if (!cov.pick) return;
+  const kind = cov.pick;
+  covStopPick(); covMsg('');
+  if (kind === 'site') {
+    document.getElementById('cov-gw').value = '';
+    document.getElementById('cov-lat').value = e.latlng.lat.toFixed(6);
+    document.getElementById('cov-lon').value = e.latlng.lng.toFixed(6);
+  } else {
+    runLink(e.latlng.lat, e.latlng.lng);
+  }
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && cov.pick) { covStopPick(); covMsg(''); } });
+
+function covClearLink() { cov.linkLayers.forEach(l => l.remove()); cov.linkLayers = []; }
+
+function covVerdictColor(a) {
+  return a.veredicto.startsWith('LIBRE') ? '#56d364' : a.veredicto.startsWith('OBSTRUIDO') ? '#f85149' : '#f0c040';
+}
+
+async function runLink(dlat, dlon) {
+  const lat = parseFloat(document.getElementById('cov-lat').value);
+  const lon = parseFloat(document.getElementById('cov-lon').value);
+  const params = covReadParams();
+  covClearLink();
+  const box = document.getElementById('cov-link');
+  box.innerHTML = '<div class="cov-busy">⏳ Analizando el perfil del terreno…</div>';
+  box.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+  try {
+    const a = await covPost('/coverage/link', {gw_lat: lat, gw_lon: lon, dev_lat: dlat, dev_lon: dlon, params});
+    cov.links.push(a);
+    if (cov.links.length > 8) cov.links.shift();
+    covDrawLink(a);
+    box.innerHTML = covLinkHtml(a);
+    box.scrollIntoView({behavior: 'smooth', block: 'start'});
+  } catch(e) {
+    box.innerHTML = `<div class="cov-err">❌ ${esc(e.message)}</div>`;
+  }
+}
+
+function covDrawLink(a) {
+  const col = covVerdictColor(a);
+  const g = [a.gateway.lat, a.gateway.lon], d = [a.dispositivo.lat, a.dispositivo.lon];
+  cov.linkLayers.push(L.polyline([g, d], {color: col, weight: 3, opacity: .9, dashArray: a.mejor_sf ? null : '6,6'}).addTo(map));
+  cov.linkLayers.push(L.circleMarker(d, {radius: 6, color: '#fff', weight: 2, fillColor: col, fillOpacity: 1})
+    .bindTooltip(`Dispositivo · ${a.rssi_previsto_dbm} dBm previstos`).addTo(map));
+  if (a.obstaculo) {
+    cov.linkLayers.push(L.circleMarker([a.obstaculo.lat, a.obstaculo.lon], {radius: 5, color: '#f85149', weight: 2, fillColor: '#000', fillOpacity: .8})
+      .bindTooltip(`Obstáculo dominante · ${a.obstaculo.cota_terreno_msnm} m s.n.m.`).addTo(map));
+  }
+}
+
+function covProfileSvg(a, light) {
+  const P = a.perfil, xs = P.dist_km, n = xs.length;
+  if (!n) return '';
+  const bg = light ? '#ffffff' : '#0d1117', bd = light ? '#d0d7de' : '#30363d', tc = light ? '#57606a' : '#6e7681';
+  const W = 350, H = 170, L0 = 40, R0 = 8, T0 = 8, B0 = 22;
+  const all = [...P.terreno_curvo_m, ...P.linea_vista_m, ...P.fresnel_m];
+  let ymin = Math.min(...all), ymax = Math.max(...all);
+  const pad = Math.max((ymax - ymin) * 0.08, 5); ymin -= pad; ymax += pad;
+  const xmax = xs[n - 1] || 1;
+  const X = d => L0 + (d / xmax) * (W - L0 - R0);
+  const Y = h => T0 + (1 - (h - ymin) / (ymax - ymin)) * (H - T0 - B0);
+  const line = arr => arr.map((v, i) => `${X(xs[i]).toFixed(1)},${Y(v).toFixed(1)}`).join(' ');
+  const ground = `${X(0).toFixed(1)},${Y(ymin).toFixed(1)} ${line(P.terreno_curvo_m)} ${X(xmax).toFixed(1)},${Y(ymin).toFixed(1)}`;
+  const col = covVerdictColor(a);
+  const ty = [ymin + pad, (ymin + ymax) / 2, ymax - pad]
+    .map(v => `<text x="${L0 - 4}" y="${(Y(v) + 3).toFixed(1)}" text-anchor="end">${Math.round(v)}</text>`).join('');
+  const tx = [0, xmax / 2, xmax]
+    .map((v, i) => `<text x="${X(v).toFixed(1)}" y="${H - 7}" text-anchor="${['start','middle','end'][i]}">${v.toFixed(1)} km</text>`).join('');
+  let obs = '';
+  if (a.obstaculo) {
+    const dkm = a.obstaculo.dist_desde_gateway_m / 1000;
+    let k = 0; xs.forEach((x, i) => { if (Math.abs(x - dkm) < Math.abs(xs[k] - dkm)) k = i; });
+    obs = `<circle cx="${X(xs[k]).toFixed(1)}" cy="${Y(P.terreno_curvo_m[k]).toFixed(1)}" r="4" fill="none" stroke="#f85149" stroke-width="2"/>`;
+  }
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" style="background:${bg};border:1px solid ${bd};border-radius:6px;font-size:9px;fill:${tc};margin-top:4px">
+      <polygon points="${ground}" fill="#8b6b3d" fill-opacity=".5" stroke="#c49a5a" stroke-width="1"/>
+      <polyline points="${line(P.fresnel_m)}" fill="none" stroke="#58a6ff" stroke-width="1" stroke-dasharray="2,3"/>
+      <polyline points="${line(P.fresnel60_m)}" fill="none" stroke="#a371f7" stroke-width="1" stroke-dasharray="5,3"/>
+      <polyline points="${line(P.linea_vista_m)}" fill="none" stroke="${col}" stroke-width="1.8"/>
+      ${obs}${ty}${tx}
+    </svg>
+    <div class="cov-hint">Perfil con curvatura terrestre (k = 4/3), en m s.n.m.:
+      <span style="color:#c49a5a">terreno</span> · <span style="color:${col}">línea de vista</span> ·
+      <span style="color:#a371f7">60 % Fresnel</span> · <span style="color:#58a6ff">1.ª zona de Fresnel</span></div>`;
+}
+
+function covMastTxt(v) { return v != null ? v + ' m' : 'más de 150 m'; }
+
+function covObstacleText(a) {
+  const o = a.obstaculo;
+  const rel = o.despeje_linea_vista_m < 0
+    ? `sobresale ${-o.despeje_linea_vista_m} m sobre la línea de vista`
+    : `queda ${o.despeje_linea_vista_m} m debajo de la línea de vista`;
+  return `Obstáculo dominante a ${(o.dist_desde_gateway_m / 1000).toFixed(2)} km del gateway (cota ${o.cota_terreno_msnm} m): ` +
+         `${rel}; le faltan ${o.falta_para_60pct_fresnel_m} m para despejar el 60 % de Fresnel.`;
+}
+
+function covLossTable(a, cls) {
+  const pl = a.perdidas_db;
+  return `<table class="${cls || 'cov-table'}">
+      <tr><th>Pérdidas del trayecto</th><th>dB</th></tr>
+      <tr><td>Espacio libre</td><td>${pl.espacio_libre}</td></tr>
+      <tr><td>Difracción del terreno (filo de cuchillo)</td><td>${pl.difraccion}</td></tr>
+      ${pl.rama_sin_vista != null ? `<tr><td>Okumura-Hata ${esc(a.params.env)} + exceso de difracción (${pl.exceso_difraccion})</td><td>${pl.rama_sin_vista}</td></tr>` : ''}
+      ${pl.rama_vista_directa != null && pl.rama_sin_vista != null ? `<tr><td>Vista directa: espacio libre + difracción + entorno (${pl.entorno_dispositivo})</td><td>${pl.rama_vista_directa}</td></tr>` : ''}
+      <tr><td><b>Total aplicado</b><div style="font-size:.66rem;opacity:.75">${esc(pl.modelo_aplicado)}</div></td><td><b>${pl.total_trayecto}</b></td></tr>
+      <tr><td>Ubicación del dispositivo (aparte)</td><td>${pl.ubicacion_dispositivo}</td></tr>
+    </table>`;
+}
+
+function covLinkHtml(a) {
+  const col = covVerdictColor(a);
+  const sfTxt = (sf, dr) => sf ? `SF${sf}${dr ? ' (' + esc(dr) + ')' : ''}` : 'sin cobertura';
+  const mrows = a.margenes.map(m => `<tr style="${m.permitido ? '' : 'opacity:.4'}">
+      <td>SF${m.sf}${m.dr ? ' · ' + esc(m.dr) : ''}</td><td>${m.sens_dbm}</td>
+      <td style="color:${m.margen_db >= 0 ? '#56d364' : '#f85149'};font-weight:600">${m.margen_db > 0 ? '+' : ''}${m.margen_db}</td></tr>`).join('');
+  const ob = a.obstaculo ? `<div class="cov-note">⛰ ${covObstacleText(a)}</div>` : '';
+  const mastTxt = covMastTxt;
+  return `
+    <div class="sp-section-title">Enlace gateway → punto</div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <span class="cov-verdict" style="background:${col}22;color:${col};border:1px solid ${col}">${esc(a.veredicto)}</span>
+      <span class="cov-note" style="margin:0">${a.distancia_km} km · rumbo ${a.rumbo_deg}°</span>
+    </div>
+    <div class="kpi-row" style="margin-top:8px">
+      <div class="kpi"><div class="kn">${a.rssi_previsto_dbm}</div><div class="kl">dBm previstos · ${sfTxt(a.mejor_sf, a.mejor_dr)}</div></div>
+      <div class="kpi" title="Espacio libre + difracción del terreno, sin pérdidas por edificios ni vegetación (cota optimista)"><div class="kn" style="color:#8b949e">${a.rssi_solo_terreno_dbm}</div><div class="kl">dBm solo terreno (optimista) · ${sfTxt(a.mejor_sf_solo_terreno)}</div></div>
+    </div>
+    ${covProfileSvg(a)}
+    ${ob}
+    <div class="cov-note">Altura de antena del gateway para línea de vista: <b>${mastTxt(a.mastil_para_linea_vista_m)}</b> ·
+      para 60 % de Fresnel: <b>${mastTxt(a.mastil_para_60pct_fresnel_m)}</b></div>
+    ${covLossTable(a)}
+    <table class="cov-table">
+      <tr><th>SF</th><th>Sens. dBm</th><th>Margen dB (ya con reserva)</th></tr>${mrows}
+    </table>
+    <div class="cov-hint">Gateway: terreno ${a.gateway.elev_msnm} m + ${a.gateway.h_m} m (altura efectiva ${a.gateway.altura_efectiva_m} m) ·
+      dispositivo: terreno ${a.dispositivo.elev_msnm} m + ${a.dispositivo.h_m} m</div>`;
+}
+
+// ── Reporte de cobertura (HTML autocontenido, imprimible a PDF) ──
+function covLoadImg(src, cors, ms) {
+  return new Promise((ok, fail) => {
+    const im = new Image();
+    const t = setTimeout(() => fail(new Error('tiempo agotado')), ms || 10000);
+    if (cors) im.crossOrigin = 'anonymous';
+    im.onload = () => { clearTimeout(t); ok(im); };
+    im.onerror = () => { clearTimeout(t); fail(new Error('imagen')); };
+    im.src = src;
+  });
+}
+
+async function covSnapshot(res, links) {
+  const W = 1100, H = 760;
+  const site = L.latLng(res.site.lat, res.site.lon);
+  const reachKm = Math.max(1, ...res.tiers.map(t => t.alcance_max_km || 0));
+  let b = site.toBounds(reachKm * 2200);
+  links.forEach(a => { b = b.extend([a.dispositivo.lat, a.dispositivo.lon]); });
+  let z = 18;
+  for (; z > 3; z--) {
+    const a1 = map.project(b.getNorthWest(), z), a2 = map.project(b.getSouthEast(), z);
+    if (a2.x - a1.x <= W - 60 && a2.y - a1.y <= H - 60) break;
+  }
+  const ctr = map.project(b.getCenter(), z);
+  const ox = Math.round(ctr.x - W / 2), oy = Math.round(ctr.y - H / 2);
+  const P = ll => { const q = map.project(ll, z); return [q.x - ox, q.y - oy]; };
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#eef0f2'; g.fillRect(0, 0, W, H);
+
+  // mapa base (OpenStreetMap)
+  const n = 1 << z, jobs = [];
+  let tiles = 0;
+  for (let tx = Math.floor(ox / 256); tx <= Math.floor((ox + W) / 256); tx++) {
+    for (let ty = Math.floor(oy / 256); ty <= Math.floor((oy + H) / 256); ty++) {
+      if (ty < 0 || ty >= n) continue;
+      const x = ((tx % n) + n) % n, s = 'abc'[Math.abs(x + ty) % 3];
+      jobs.push(covLoadImg(`https://${s}.tile.openstreetmap.org/${z}/${x}/${ty}.png`, true, 12000)
+        .then(im => { g.drawImage(im, tx * 256 - ox, ty * 256 - oy); tiles++; }, () => {}));
+    }
+  }
+  await Promise.all(jobs);
+
+  // cobertura calculada
+  const ov = await covLoadImg('data:image/png;base64,' + res.image.png_base64, false);
+  const [[bs, bw], [bn, be]] = res.image.bounds;
+  const [x1, y1] = P([bn, bw]), [x2, y2] = P([bs, be]);
+  g.save(); g.globalAlpha = 0.62; g.imageSmoothingEnabled = false;
+  g.drawImage(ov, x1, y1, x2 - x1, y2 - y1);
+  g.restore();
+
+  // enlaces analizados
+  links.forEach((a, i) => {
+    const col = covVerdictColor(a);
+    const [gx, gy] = P([a.gateway.lat, a.gateway.lon]), [dx, dy] = P([a.dispositivo.lat, a.dispositivo.lon]);
+    g.strokeStyle = col; g.lineWidth = 3; g.setLineDash(a.mejor_sf ? [] : [8, 6]);
+    g.beginPath(); g.moveTo(gx, gy); g.lineTo(dx, dy); g.stroke(); g.setLineDash([]);
+    g.fillStyle = col; g.strokeStyle = '#fff'; g.lineWidth = 2;
+    g.beginPath(); g.arc(dx, dy, 7, 0, 2 * Math.PI); g.fill(); g.stroke();
+    g.font = 'bold 14px sans-serif'; g.lineWidth = 3; g.strokeStyle = '#fff';
+    g.strokeText(String(i + 1), dx + 9, dy - 7); g.fillStyle = '#111'; g.fillText(String(i + 1), dx + 9, dy - 7);
+  });
+
+  // sitio
+  const [sx, sy] = P(site);
+  g.fillStyle = '#a371f7'; g.strokeStyle = '#fff'; g.lineWidth = 3;
+  g.beginPath(); g.arc(sx, sy, 8, 0, 2 * Math.PI); g.fill(); g.stroke();
+
+  // leyenda
+  const head = 'Cobertura LoRaWAN (subida)';
+  const rows = res.tiers.map(t => [t.color, `${t.name} · ${t.sf_label}${t.dr ? ' (' + t.dr + ')' : ''}`]);
+  g.font = 'bold 13px sans-serif';
+  let lw = g.measureText(head).width;
+  g.font = '13px sans-serif';
+  rows.forEach(r => { lw = Math.max(lw, 22 + g.measureText(r[1]).width); });
+  lw += 22;
+  const lh = 36 + rows.length * 21;
+  g.fillStyle = 'rgba(255,255,255,.93)'; g.strokeStyle = '#8c959f'; g.lineWidth = 1;
+  g.fillRect(12, 12, lw, lh); g.strokeRect(12.5, 12.5, lw, lh);
+  g.fillStyle = '#111'; g.font = 'bold 13px sans-serif'; g.fillText(head, 22, 32);
+  g.font = '13px sans-serif';
+  rows.forEach(([c, t], i) => {
+    const y = 42 + i * 21;
+    g.fillStyle = c; g.fillRect(22, y, 14, 14);
+    g.fillStyle = '#111'; g.fillText(t, 44, y + 12);
+  });
+
+  // escala gráfica
+  const mpp = 40075016.686 * Math.cos(site.lat * Math.PI / 180) / (256 * Math.pow(2, z));
+  const raw = mpp * 170, pw = Math.pow(10, Math.floor(Math.log10(raw)));
+  const meters = [1, 2, 5].map(k => k * pw).filter(v => v <= raw).pop() || pw;
+  const spx = meters / mpp, slabel = meters >= 1000 ? (meters / 1000) + ' km' : meters + ' m';
+  g.font = '12px sans-serif';
+  g.fillStyle = 'rgba(255,255,255,.9)'; g.fillRect(12, H - 40, spx + g.measureText(slabel).width + 30, 28);
+  g.fillStyle = '#111'; g.fillRect(20, H - 25, spx, 4);
+  g.fillRect(20, H - 31, 2, 10); g.fillRect(20 + spx - 2, H - 31, 2, 10);
+  g.fillText(slabel, 28 + spx, H - 19);
+
+  // norte
+  g.fillStyle = 'rgba(255,255,255,.9)'; g.fillRect(W - 46, 12, 34, 42);
+  g.fillStyle = '#111'; g.beginPath(); g.moveTo(W - 29, 18); g.lineTo(W - 37, 36); g.lineTo(W - 21, 36); g.closePath(); g.fill();
+  g.font = 'bold 12px sans-serif'; g.textAlign = 'center'; g.fillText('N', W - 29, 50); g.textAlign = 'left';
+
+  // atribución
+  const attr = (tiles ? '© OpenStreetMap contributors · ' : 'Mapa base no disponible · ') + 'Terreno: Copernicus DEM GLO-30';
+  g.font = '11px sans-serif';
+  const aw = g.measureText(attr).width + 12;
+  g.fillStyle = 'rgba(255,255,255,.88)'; g.fillRect(W - aw - 4, H - 22, aw, 17);
+  g.fillStyle = '#333'; g.fillText(attr, W - aw + 2, H - 9);
+
+  return {url: cv.toDataURL('image/jpeg', 0.9), basemap: tiles > 0};
+}
+
+function covReportHtml(res, links, snap) {
+  const p = res.params, s = res.site, st = res.stats, lb = res.link_budget, o = cov.opts || {};
+  const gw = cov.gwId ? window._gwMap[cov.gwId] : null;
+  const info = gw && gw.site ? gw.site : null;
+  const lbl = (d, k) => (d && d[k]) || k;
+  const now = new Date().toLocaleString('es-MX', {timeZone: 'America/Mexico_City', dateStyle: 'long', timeStyle: 'short'});
+  const title = gw ? ((info && info.site_name) || gw.name) : `Sitio ${s.lat}, ${s.lon}`;
+  const last = res.tiers[res.tiers.length - 1], first = res.tiers[0];
+  const eq = o.equipo || {};
+  const tierRows = res.tiers.map(t => `<tr>
+      <td><span class="sw" style="background:${t.color}"></span>${esc(t.name)}</td>
+      <td>${esc(t.sf_label)}${t.dr ? ' · ' + esc(t.dr) : ''}</td><td>${t.sens_dbm}</td><td>${t.perdida_max_db}</td>
+      <td>${t.area_km2}</td><td>${t.alcance_tipico_km}</td><td>${t.alcance_max_km}</td><td>${t.alcance_sin_terreno_km}</td></tr>`).join('');
+  const lbRows = lb.por_sf.map(r => `<tr class="${r.permitido ? '' : 'off'}">
+      <td>SF${r.sf}${r.dr ? ' · ' + esc(r.dr) : ''}${r.permitido ? '' : ' (no disponible en subida)'}</td>
+      <td>${r.snr_min_db}</td><td>${r.sens_dbm}</td><td>${r.perdida_max_db}</td></tr>`).join('');
+  const linkHtml = links.map((a, i) => {
+    const col = covVerdictColor(a);
+    return `<div class="avoid link">
+      <h3>${i + 1}. Punto ${a.dispositivo.lat.toFixed(5)}, ${a.dispositivo.lon.toFixed(5)} · ${a.distancia_km} km · rumbo ${a.rumbo_deg}°</h3>
+      <p><span class="verdict" style="background:${col}22;color:${col};border:1px solid ${col}">${esc(a.veredicto)}</span>
+        RSSI previsto <b>${a.rssi_previsto_dbm} dBm</b> → ${a.mejor_sf ? '<b>SF' + a.mejor_sf + (a.mejor_dr ? ' (' + esc(a.mejor_dr) + ')' : '') + '</b>' : '<b>sin cobertura</b>'}
+        · solo terreno (optimista): ${a.rssi_solo_terreno_dbm} dBm</p>
+      ${covProfileSvg(a, true)}
+      ${a.obstaculo ? `<p class="note">${covObstacleText(a)}</p>` : ''}
+      <p class="note">Altura de antena del gateway para línea de vista: <b>${covMastTxt(a.mastil_para_linea_vista_m)}</b> ·
+        para 60 % de Fresnel: <b>${covMastTxt(a.mastil_para_60pct_fresnel_m)}</b>.
+        Dispositivo: terreno ${a.dispositivo.elev_msnm} m s.n.m. + ${a.dispositivo.h_m} m.</p>
+      ${covLossTable(a, 'tbl')}
+    </div>`;
+  }).join('');
+  return `<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8">
+<title>Reporte de cobertura LoRaWAN — ${esc(title)}</title>
+<style>
+  body { font-family: 'Segoe UI', Arial, sans-serif; color: #1f2328; margin: 0; background: #eef1f4; }
+  .page { max-width: 1000px; margin: 18px auto; background: #fff; padding: 30px 36px; box-shadow: 0 2px 12px rgba(0,0,0,.08); }
+  h1 { font-size: 22px; margin: 0 0 4px; color: #0b3d91; }
+  h2 { font-size: 15px; margin: 24px 0 8px; color: #0b3d91; border-bottom: 2px solid #e1e4e8; padding-bottom: 4px; }
+  h3 { font-size: 13px; margin: 16px 0 6px; }
+  .sub { color: #57606a; font-size: 12px; }
+  table, .tbl { border-collapse: collapse; width: 100%; font-size: 12px; margin-top: 6px; }
+  th, td { border: 1px solid #d0d7de; padding: 5px 8px; text-align: left; vertical-align: top; }
+  th { background: #f6f8fa; font-weight: 600; }
+  tr.off td { color: #8c959f; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 10px 0 14px; }
+  .kpi { border: 1px solid #d0d7de; border-radius: 8px; padding: 10px; text-align: center; }
+  .kpi b { display: block; font-size: 22px; color: #0b3d91; }
+  .kpi span { font-size: 11px; color: #57606a; }
+  .map { width: 100%; border: 1px solid #d0d7de; border-radius: 6px; display: block; }
+  .sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: middle; margin-right: 6px; }
+  .note { font-size: 11.5px; color: #57606a; line-height: 1.5; }
+  ul.note { padding-left: 18px; } ul.note li { margin: 3px 0; }
+  .verdict { display: inline-block; padding: 2px 10px; border-radius: 10px; font-weight: 700; font-size: 12px; margin-right: 6px; }
+  .link { border-top: 1px dashed #d0d7de; margin-top: 12px; }
+  .link svg { display: block; max-width: 640px; }
+  .foot { margin-top: 26px; padding-top: 10px; border-top: 1px solid #e1e4e8; font-size: 11px; color: #8c959f; }
+  @page { size: A4; margin: 14mm; }
+  @media print { body { background: #fff; } .page { margin: 0; padding: 0; box-shadow: none; max-width: none; }
+                 h2, h3 { break-after: avoid; } .avoid, table, svg, img { break-inside: avoid; } }
+</style></head>
+<body><div class="page">
+  <h1>Reporte de cobertura LoRaWAN</h1>
+  <div class="sub">${gw ? esc(title) + ' · gateway ' + esc(gw.name) + ' (' + esc(gw.gateway_id) + ') · ' : 'Coordenada manual · '}${s.lat}, ${s.lon} · ${esc(now)} (hora CDMX)</div>
+  ${info && info.address ? `<div class="sub">📍 ${esc(info.address)}</div>` : ''}
+
+  <h2>Resumen</h2>
+  <div class="kpis">
+    <div class="kpi"><b>${st.area_cubierta_km2}</b><span>km² con cobertura (${st.area_cubierta_pct} % de ${st.area_analizada_km2} km² analizados)</span></div>
+    <div class="kpi"><b>${last.alcance_tipico_km} km</b><span>alcance típico continuo (${esc(last.sf_label)})</span></div>
+    <div class="kpi"><b>${first.area_km2}</b><span>km² en ${esc(first.sf_label)} (mejor zona)</span></div>
+    <div class="kpi"><b>${st.area_con_linea_de_vista_pct} %</b><span>del área con vista directa</span></div>
+  </div>
+  <p class="note">Con los supuestos de abajo, un dispositivo ${({exterior: 'en exterior', interior: 'en interior de edificio', registro: 'en registro o pozo'})[p.dev_loc] || ''} de ${p.dev_eirp_dbm} dBm
+    tendría cobertura continua hasta unos <b>${last.alcance_tipico_km} km</b> del gateway (mediana entre direcciones) y zonas aisladas
+    hasta ${last.alcance_max_km} km, ya con ${p.fade_margin_db} dB de margen de reserva.</p>
+  <img class="map" src="${snap.url}" alt="Mapa de cobertura">
+  ${snap.basemap ? '' : '<p class="note">No se pudo cargar el mapa base; se muestra solo la cobertura.</p>'}
+
+  <h2>Zonas de cobertura</h2>
+  <table>
+    <tr><th>Zona</th><th>SF / DR</th><th>Sensibilidad (dBm)</th><th>Pérdida máx. (dB)</th><th>Área (km²)</th>
+        <th>Alcance típico (km)</th><th>Alcance máx. (km)</th><th>Sin terreno (km)</th></tr>
+    ${tierRows}
+  </table>
+
+  <div class="grid">
+    <div class="avoid">
+      <h2>Sitio</h2>
+      <table>
+        <tr><th>Coordenadas</th><td>${s.lat}, ${s.lon}</td></tr>
+        ${info && info.site_name ? `<tr><th>Sitio</th><td>${esc(info.site_name)}</td></tr>` : ''}
+        <tr><th>Terreno (superficie)</th><td>${s.elev_msnm} m s.n.m.</td></tr>
+        <tr><th>Altura de antena</th><td>${s.h_gw_m} m</td></tr>
+        <tr><th>Altura efectiva</th><td>${s.altura_efectiva_m.media} m (${s.altura_efectiva_m.min}–${s.altura_efectiva_m.max} según la dirección)</td></tr>
+        <tr><th>Radio analizado</th><td>${p.radius_km} km · ${st.radiales} radiales · muestra cada ${st.paso_m} m</td></tr>
+      </table>
+    </div>
+    <div class="avoid">
+      <h2>Equipo y parámetros</h2>
+      <table>
+        <tr><th>Gateway</th><td>${esc(eq.gateway || 'Kerlink exterior')} · usada: ${p.sens_sf12_dbm} dBm a SF12</td></tr>
+        <tr><th>Antena</th><td>${esc(eq.antena || '')} · usada: ${p.g_gw_dbi} dBi</td></tr>
+        <tr><th>Cable</th><td>${esc(eq.cable || '')} · usado: ${p.l_cable_db} dB</td></tr>
+        <tr><th>Frecuencia / plan</th><td>${p.freq_mhz} MHz · ${esc(lbl(o.regiones, p.region))}</td></tr>
+        <tr><th>Dispositivo</th><td>PIRE ${p.dev_eirp_dbm} dBm · a ${p.h_dev} m · ${esc(lbl(o.ubicaciones, p.dev_loc))}</td></tr>
+        <tr><th>Entorno</th><td>${esc(lbl(o.entornos, p.env))}</td></tr>
+        <tr><th>Margen de reserva</th><td>${p.fade_margin_db} dB</td></tr>
+      </table>
+    </div>
+  </div>
+
+  <div class="avoid">
+    <h2>Presupuesto de enlace (subida: dispositivo → gateway)</h2>
+    <p class="note">PIRE del dispositivo ${lb.pire_dispositivo_dbm} dBm + antena del gateway ${lb.ganancia_antena_gw_dbi} dBi − cable ${lb.perdida_cable_db} dB
+      − ubicación ${lb.perdida_ubicacion_db} dB − reserva ${lb.margen_reserva_db} dB − sensibilidad = pérdida de trayecto máxima.</p>
+    <table><tr><th>SF / DR</th><th>SNR mínimo (dB)</th><th>Sensibilidad (dBm)</th><th>Pérdida máx. (dB)</th></tr>${lbRows}</table>
+  </div>
+
+  ${links.length ? `<h2>Enlaces analizados</h2>${linkHtml}` : ''}
+
+  <h2>Metodología y supuestos</h2>
+  <ul class="note">${(res.supuestos || []).map(x => '<li>' + esc(x) + '</li>').join('')}</ul>
+
+  <div class="foot">Generado con Gateway Monitor · IotNet · modelo ${esc(res.version || '')}.
+    Mapa base © OpenStreetMap contributors. Terreno: Copernicus DEM GLO-30 (© DLR / Airbus, distribuido por ESA).</div>
+</div></body></html>`;
+}
+
+async function covReport(mode) {
+  if (!cov.result) { covMsg('Primero calcula una cobertura.', true); return; }
+  const w = mode === 'print' ? window.open('', '_blank') : null;
+  if (mode === 'print' && !w) { covMsg('El navegador bloqueó la ventana del reporte; permite ventanas emergentes para este sitio.', true); return; }
+  if (w) w.document.write('<p style="font-family:sans-serif;padding:20px">Generando reporte…</p>');
+  covMsg('⏳ Generando el reporte con el mapa…');
+  try {
+    const snap = await covSnapshot(cov.result, cov.links);
+    const html = covReportHtml(cov.result, cov.links, snap);
+    if (w) {
+      w.document.open(); w.document.write(html); w.document.close();
+      setTimeout(() => { try { w.focus(); w.print(); } catch(e) {} }, 700);
+    } else {
+      const gw = cov.gwId ? window._gwMap[cov.gwId] : null;
+      const base = ((gw && ((gw.site && gw.site.site_name) || gw.name)) || `${cov.result.site.lat}_${cov.result.site.lon}`)
+        .normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^\w.-]+/g, '_');
+      const stamp = new Date().toLocaleString('sv-SE', {timeZone: 'America/Mexico_City'}).slice(0, 16).replace(/[-: ]/g, '');
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([html], {type: 'text/html;charset=utf-8'}));
+      a.download = `reporte_cobertura_${base}_${stamp}.html`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    }
+    covMsg(snap.basemap ? '' : 'Reporte generado sin mapa base (no se pudieron cargar las teselas de OpenStreetMap).', !snap.basemap);
+  } catch(e) {
+    if (w) w.close();
+    covMsg('❌ No se pudo generar el reporte: ' + esc(e.message), true);
+  }
+}
 
 // ── Boot ──────────────────────────────────────────────────────────────────────
 (async () => {
