@@ -247,6 +247,21 @@ ul.cov-note li { margin: 3px 0; }
 details.cov-details summary { cursor: pointer; font-size: .74rem; color: #8b949e; margin: 12px 0 2px; }
 .cov-overlay { image-rendering: pixelated; }
 #cov-panel .kpi .kn { font-size: 1.15rem; }
+.cov-check { display: flex; gap: 7px; align-items: flex-start; font-size: .74rem; color: #c9d1d9; cursor: pointer; line-height: 1.35; margin-top: 8px; }
+.cov-check input { margin: 2px 0 0; accent-color: #1f6feb; }
+.cov-prog { height: 5px; background: #21262d; border-radius: 3px; margin-top: 7px; overflow: hidden; }
+.cov-prog > div { height: 100%; background: #58a6ff; border-radius: 3px; transition: width .4s ease; }
+.cov-table td.cov-num { text-align: right; white-space: nowrap; }
+.cov-table tr.cov-best td { background: #12261e; }
+.cov-sbtn { padding: 2px 7px !important; font-size: .7rem !important; }
+.cov-oro-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
+.cov-oro-card { background: #161b22; border: 1px solid #30363d; border-radius: 6px; padding: 5px 5px 3px; cursor: pointer; min-width: 0; }
+.cov-oro-card:hover { border-color: #58a6ff; }
+.cov-oro-card svg { margin-top: 3px !important; }
+.cov-oro-h { font-size: .7rem; color: #e1e4e8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cov-oro-s { font-size: .62rem; color: #8b949e; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cov-pin { display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%;
+  border: 2px solid #fff; color: #fff; font: 700 11px/1 sans-serif; box-shadow: 0 1px 4px rgba(0,0,0,.6); cursor: pointer; }
 
 /* ── Scrollbar ── */
 ::-webkit-scrollbar{width:5px} ::-webkit-scrollbar-track{background:transparent} ::-webkit-scrollbar-thumb{background:#30363d;border-radius:3px}
@@ -396,8 +411,21 @@ details.cov-details summary { cursor: pointer; font-size: .74rem; color: #8b949e
             <button class="btn-sm" onclick="covClear()" title="Quitar la cobertura calculada del mapa">🧹 Quitar</button>
             <button class="btn-sm" onclick="covResetDefaults()" title="Volver a los valores del datasheet">↺</button>
           </div>
+
+          <div class="sp-section-title">Mejor sitio cercano</div>
+          <div class="cov-grid">
+            <div class="cov-field"><label>Buscar en un radio de</label>
+              <select id="cov-search-km"><option value="1">1 km</option><option value="2" selected>2 km</option><option value="3">3 km</option><option value="5">5 km</option></select></div>
+            <div class="cov-field" style="display:flex;align-items:flex-end">
+              <button class="btn-sm" style="width:100%;border-color:#9e6a03;color:#f0c040" id="cov-search-btn" onclick="runSearch()">🎯 Buscar mejor sitio</button></div>
+          </div>
+          <label class="cov-check"><input type="checkbox" id="cov-search-cover">Que el nuevo sitio también cubra el punto indicado</label>
+          <div class="cov-hint">Prueba cientos de puntos alrededor de la coordenada con el mismo equipo y propone los 3 que cubren más área, cerca de calles con casas (OpenStreetMap). Tarda de 15 s a 1 min.</div>
+
           <div id="cov-msg"></div>
+          <div id="cov-search"></div>
           <div id="cov-result"></div>
+          <div id="cov-oro"></div>
           <div id="cov-link"></div>
         </div>
       </div>
@@ -1331,7 +1359,9 @@ const COV_FIELDS  = ['h_gw','g_gw_dbi','l_cable_db','sens_sf12_dbm','freq_mhz','
                      'dev_eirp_dbm','h_dev','dev_loc','env','fade_margin_db','radius_km'];
 const COV_SELECTS = {region: 'regiones', env: 'entornos', dev_loc: 'ubicaciones'};
 const cov = {opts: null, overlay: null, siteMarker: null, gwId: null, result: null,
-             pick: null, linkLayers: [], links: [], busy: false};
+             pick: null, linkLayers: [], links: [], busy: false,
+             search: null, searchLayers: [], searching: false, reporting: false,
+             oro: null, oroLayers: [], oroLim: null};
 
 function covIsShowing(gwId) { return !!(cov.overlay && cov.gwId && cov.gwId === gwId); }
 function covOverlayOpacity() { return Math.min(0.9, 0.3 + 0.55 * coverageOpacity); }
@@ -1343,6 +1373,14 @@ function covMsg(html, isErr) {
 
 async function covPost(path, body) {
   const r = await fetch(API + path, {method: 'POST', headers: authHeaders(), body: JSON.stringify(body)});
+  let d = null; try { d = await r.json(); } catch(e) {}
+  if (r.status === 401) { doLogout(); throw new Error('La sesión expiró'); }
+  if (!r.ok) throw new Error((d && d.detail) ? (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)) : ('HTTP ' + r.status));
+  return d;
+}
+
+async function covGet(path) {
+  const r = await fetch(API + path, {headers: authHeaders()});
   let d = null; try { d = await r.json(); } catch(e) {}
   if (r.status === 401) { doLogout(); throw new Error('La sesión expiró'); }
   if (!r.ok) throw new Error((d && d.detail) ? (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)) : ('HTTP ' + r.status));
@@ -1443,9 +1481,12 @@ async function runCoverage() {
     cov.links = [];
     covClearLink();
     document.getElementById('cov-link').innerHTML = '';
+    if (cov.search && !covSearchFor(res)) covClearSearch();   // sitio lejos de la búsqueda anterior
+    cov.oro = null; cov.oroLim = null; covClearProfiles();
     covShow(res);
     covRender(res);
     covMsg('');
+    runProfiles();   // perfiles del terreno hacia los sitios propuestos y el límite de la cobertura
   } catch(e) {
     covMsg('❌ ' + esc(e.message), true);
   } finally {
@@ -1474,6 +1515,9 @@ function covClear() {
   if (cov.overlay) { cov.overlay.remove(); cov.overlay = null; }
   if (cov.siteMarker) { cov.siteMarker.remove(); cov.siteMarker = null; }
   covClearLink();
+  covClearSearch();
+  covClearProfiles(); cov.oro = null; cov.oroLim = null;
+  document.getElementById('cov-oro').innerHTML = '';
   cov.result = null; cov.gwId = null; cov.links = [];
   document.getElementById('cov-result').innerHTML = '';
   document.getElementById('cov-link').innerHTML = '';
@@ -1508,8 +1552,8 @@ function covRender(res) {
   document.getElementById('cov-result').innerHTML = `
     <div class="sp-section-title">Resultado</div>
     <div class="cov-actions" style="margin:0 0 10px">
-      <button class="btn-sm" style="flex:1;border-color:#238636;color:#56d364" onclick="covReport('download')">📄 Descargar reporte</button>
-      <button class="btn-sm" style="flex:1" onclick="covReport('print')">🖨️ Imprimir / PDF</button>
+      <button class="btn-sm" style="flex:1;border-color:#1f6feb;color:#58a6ff" onclick="covReport('docx')" title="Reporte ejecutivo en Word (.docx), editable">📝 Reporte Word</button>
+      <button class="btn-sm" style="flex:1;border-color:#da3633;color:#ff7b72" onclick="covReport('pdf')" title="Reporte ejecutivo en PDF">📕 Reporte PDF</button>
     </div>
     <div class="kpi-row">
       <div class="kpi"><div class="kn">${s.area_cubierta_km2}</div><div class="kl">km² con cobertura</div></div>
@@ -1536,6 +1580,7 @@ function covRender(res) {
 
 // ── Enlace punto a punto ──
 function covStartPick(kind) {
+  if (kind === 'lim' && !cov.result) { covMsg('Primero calcula una cobertura.', true); return; }
   if (kind === 'link') {
     const lat = parseFloat(document.getElementById('cov-lat').value);
     const lon = parseFloat(document.getElementById('cov-lon').value);
@@ -1543,8 +1588,8 @@ function covStartPick(kind) {
   }
   cov.pick = kind;
   map.getContainer().style.cursor = 'crosshair';
-  covMsg(kind === 'site'
-    ? '👆 Haz clic en el mapa para fijar el sitio del gateway (Esc para cancelar).'
+  covMsg(kind === 'site' ? '👆 Haz clic en el mapa para fijar el sitio del gateway (Esc para cancelar).'
+    : kind === 'lim' ? '👆 Haz clic en el mapa donde quieres el punto L del perfil (Esc para cancelar).'
     : '👆 Haz clic en el mapa donde estaría el dispositivo (Esc para cancelar).');
 }
 
@@ -1561,6 +1606,9 @@ map.on('click', e => {
     document.getElementById('cov-gw').value = '';
     document.getElementById('cov-lat').value = e.latlng.lat.toFixed(6);
     document.getElementById('cov-lon').value = e.latlng.lng.toFixed(6);
+  } else if (kind === 'lim') {
+    cov.oroLim = {lat: +e.latlng.lat.toFixed(6), lon: +e.latlng.lng.toFixed(6)};
+    runProfiles(true);
   } else {
     runLink(e.latlng.lat, e.latlng.lng);
   }
@@ -1605,7 +1653,8 @@ function covDrawLink(a) {
   }
 }
 
-function covProfileSvg(a, light) {
+// standalone: SVG independiente (xmlns, tamaño fijo, fondo propio) para pasarlo a PNG en el reporte
+function covProfileSvgCore(a, light, standalone) {
   const P = a.perfil, xs = P.dist_km, n = xs.length;
   if (!n) return '';
   const bg = light ? '#ffffff' : '#0d1117', bd = light ? '#d0d7de' : '#30363d', tc = light ? '#57606a' : '#6e7681';
@@ -1629,13 +1678,22 @@ function covProfileSvg(a, light) {
     let k = 0; xs.forEach((x, i) => { if (Math.abs(x - dkm) < Math.abs(xs[k] - dkm)) k = i; });
     obs = `<circle cx="${X(xs[k]).toFixed(1)}" cy="${Y(P.terreno_curvo_m[k]).toFixed(1)}" r="4" fill="none" stroke="#f85149" stroke-width="2"/>`;
   }
-  return `<svg viewBox="0 0 ${W} ${H}" width="100%" style="background:${bg};border:1px solid ${bd};border-radius:6px;font-size:9px;fill:${tc};margin-top:4px">
+  const head = standalone
+    ? `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="font-family:Helvetica,Arial,sans-serif;font-size:9px;fill:${tc}"><rect width="${W}" height="${H}" fill="${bg}"/>`
+    : `<svg viewBox="0 0 ${W} ${H}" width="100%" style="background:${bg};border:1px solid ${bd};border-radius:6px;font-size:9px;fill:${tc};margin-top:4px">`;
+  return `${head}
       <polygon points="${ground}" fill="#8b6b3d" fill-opacity=".5" stroke="#c49a5a" stroke-width="1"/>
       <polyline points="${line(P.fresnel_m)}" fill="none" stroke="#58a6ff" stroke-width="1" stroke-dasharray="2,3"/>
       <polyline points="${line(P.fresnel60_m)}" fill="none" stroke="#a371f7" stroke-width="1" stroke-dasharray="5,3"/>
       <polyline points="${line(P.linea_vista_m)}" fill="none" stroke="${col}" stroke-width="1.8"/>
       ${obs}${ty}${tx}
-    </svg>
+    </svg>`;
+}
+
+function covProfileSvg(a, light) {
+  if (!a.perfil || !a.perfil.dist_km.length) return '';
+  const col = covVerdictColor(a);
+  return `${covProfileSvgCore(a, light, false)}
     <div class="cov-hint">Perfil con curvatura terrestre (k = 4/3), en m s.n.m.:
       <span style="color:#c49a5a">terreno</span> · <span style="color:${col}">línea de vista</span> ·
       <span style="color:#a371f7">60 % Fresnel</span> · <span style="color:#58a6ff">1.ª zona de Fresnel</span></div>`;
@@ -1665,7 +1723,7 @@ function covLossTable(a, cls) {
     </table>`;
 }
 
-function covLinkHtml(a) {
+function covLinkHtml(a, title) {
   const col = covVerdictColor(a);
   const sfTxt = (sf, dr) => sf ? `SF${sf}${dr ? ' (' + esc(dr) + ')' : ''}` : 'sin cobertura';
   const mrows = a.margenes.map(m => `<tr style="${m.permitido ? '' : 'opacity:.4'}">
@@ -1674,7 +1732,7 @@ function covLinkHtml(a) {
   const ob = a.obstaculo ? `<div class="cov-note">⛰ ${covObstacleText(a)}</div>` : '';
   const mastTxt = covMastTxt;
   return `
-    <div class="sp-section-title">Enlace gateway → punto</div>
+    <div class="sp-section-title">${title ? esc(title) : 'Enlace gateway → punto'}</div>
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
       <span class="cov-verdict" style="background:${col}22;color:${col};border:1px solid ${col}">${esc(a.veredicto)}</span>
       <span class="cov-note" style="margin:0">${a.distancia_km} km · rumbo ${a.rumbo_deg}°</span>
@@ -1695,7 +1753,7 @@ function covLinkHtml(a) {
       dispositivo: terreno ${a.dispositivo.elev_msnm} m + ${a.dispositivo.h_m} m</div>`;
 }
 
-// ── Reporte de cobertura (HTML autocontenido, imprimible a PDF) ──
+// ── Foto del mapa (mapa base + cobertura + enlaces + búsqueda) para el reporte ──
 function covLoadImg(src, cors, ms) {
   return new Promise((ok, fail) => {
     const im = new Image();
@@ -1707,25 +1765,18 @@ function covLoadImg(src, cors, ms) {
   });
 }
 
-async function covSnapshot(res, links) {
-  const W = 1100, H = 760;
-  const site = L.latLng(res.site.lat, res.site.lon);
-  const reachKm = Math.max(1, ...res.tiers.map(t => t.alcance_max_km || 0));
-  let b = site.toBounds(reachKm * 2200);
-  links.forEach(a => { b = b.extend([a.dispositivo.lat, a.dispositivo.lon]); });
+// Lienzo W×H con el mapa base de OpenStreetMap encuadrado en `bounds` (P: lat/lon → pixel; mpp: metros por pixel)
+async function covCanvas(W, H, bounds, pad) {
   let z = 18;
   for (; z > 3; z--) {
-    const a1 = map.project(b.getNorthWest(), z), a2 = map.project(b.getSouthEast(), z);
-    if (a2.x - a1.x <= W - 60 && a2.y - a1.y <= H - 60) break;
+    const a1 = map.project(bounds.getNorthWest(), z), a2 = map.project(bounds.getSouthEast(), z);
+    if (a2.x - a1.x <= W - pad && a2.y - a1.y <= H - pad) break;
   }
-  const ctr = map.project(b.getCenter(), z);
+  const ctr = map.project(bounds.getCenter(), z);
   const ox = Math.round(ctr.x - W / 2), oy = Math.round(ctr.y - H / 2);
-  const P = ll => { const q = map.project(ll, z); return [q.x - ox, q.y - oy]; };
   const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
   const g = cv.getContext('2d');
   g.fillStyle = '#eef0f2'; g.fillRect(0, 0, W, H);
-
-  // mapa base (OpenStreetMap)
   const n = 1 << z, jobs = [];
   let tiles = 0;
   for (let tx = Math.floor(ox / 256); tx <= Math.floor((ox + W) / 256); tx++) {
@@ -1737,6 +1788,69 @@ async function covSnapshot(res, links) {
     }
   }
   await Promise.all(jobs);
+  const lat = bounds.getCenter().lat;
+  return {cv, g, W, H, z, get tiles() { return tiles; },
+          P: ll => { const q = map.project(ll, z); return [q.x - ox, q.y - oy]; },
+          mpp: 40075016.686 * Math.cos(lat * Math.PI / 180) / (256 * Math.pow(2, z))};
+}
+
+function covCanvasPin(g, x, y, label, color, r) {
+  r = r || 11;
+  g.fillStyle = color; g.strokeStyle = '#fff'; g.lineWidth = 2.5;
+  g.beginPath(); g.arc(x, y, r, 0, 2 * Math.PI); g.fill(); g.stroke();
+  g.fillStyle = '#fff'; g.font = `bold ${r >= 10 ? 12 : 10}px sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(label, x, y + 0.5); g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+}
+
+function covCanvasLegend(c, head, rows) {   // rows: [[color | fn(g, cx, cy), texto]]
+  const g = c.g;
+  g.font = 'bold 13px sans-serif';
+  let lw = g.measureText(head).width;
+  g.font = '13px sans-serif';
+  rows.forEach(r => { lw = Math.max(lw, 22 + g.measureText(r[1]).width); });
+  lw += 22;
+  const lh = 36 + rows.length * 21;
+  g.fillStyle = 'rgba(255,255,255,.93)'; g.strokeStyle = '#8c959f'; g.lineWidth = 1;
+  g.fillRect(12, 12, lw, lh); g.strokeRect(12.5, 12.5, lw, lh);
+  g.fillStyle = '#111'; g.font = 'bold 13px sans-serif'; g.fillText(head, 22, 32);
+  rows.forEach(([mark, t], i) => {
+    const y = 42 + i * 21;
+    if (typeof mark === 'function') mark(g, 29, y + 7);
+    else { g.fillStyle = mark; g.fillRect(22, y, 14, 14); }
+    g.fillStyle = '#111'; g.font = '13px sans-serif'; g.fillText(t, 44, y + 12);
+  });
+}
+
+function covCanvasDecor(c, attrExtra) {   // escala gráfica, norte y atribución
+  const {g, W, H, mpp} = c;
+  const raw = mpp * 170, pw = Math.pow(10, Math.floor(Math.log10(raw)));
+  const meters = [1, 2, 5].map(k => k * pw).filter(v => v <= raw).pop() || pw;
+  const spx = meters / mpp, slabel = meters >= 1000 ? (meters / 1000) + ' km' : meters + ' m';
+  g.font = '12px sans-serif';
+  g.fillStyle = 'rgba(255,255,255,.9)'; g.fillRect(12, H - 40, spx + g.measureText(slabel).width + 30, 28);
+  g.fillStyle = '#111'; g.fillRect(20, H - 25, spx, 4);
+  g.fillRect(20, H - 31, 2, 10); g.fillRect(20 + spx - 2, H - 31, 2, 10);
+  g.fillText(slabel, 28 + spx, H - 19);
+  g.fillStyle = 'rgba(255,255,255,.9)'; g.fillRect(W - 46, 12, 34, 42);
+  g.fillStyle = '#111'; g.beginPath(); g.moveTo(W - 29, 18); g.lineTo(W - 37, 36); g.lineTo(W - 21, 36); g.closePath(); g.fill();
+  g.font = 'bold 12px sans-serif'; g.textAlign = 'center'; g.fillText('N', W - 29, 50); g.textAlign = 'left';
+  const attr = (c.tiles ? '© OpenStreetMap contributors' : 'Mapa base no disponible') + (attrExtra ? ' · ' + attrExtra : '');
+  g.font = '11px sans-serif';
+  const aw = g.measureText(attr).width + 12;
+  g.fillStyle = 'rgba(255,255,255,.88)'; g.fillRect(W - aw - 4, H - 22, aw, 17);
+  g.fillStyle = '#333'; g.fillText(attr, W - aw + 2, H - 9);
+}
+
+// Mapa principal del reporte: cobertura, perfiles del terreno, enlaces, sitio y búsqueda
+async function covSnapshot(res, links, search, oro) {
+  const W = 1100, H = 760;
+  const site = L.latLng(res.site.lat, res.site.lon);
+  const reachKm = Math.max(1, ...res.tiers.map(t => t.alcance_max_km || 0));
+  let b = site.toBounds(reachKm * 2200);
+  links.forEach(a => { b = b.extend([a.dispositivo.lat, a.dispositivo.lon]); });
+  if (search) b = b.extend(L.latLng(search.centro.lat, search.centro.lon).toBounds(search.radio_busqueda_km * 2200));
+  if (oro) oro.items.forEach(a => { b = b.extend([a.dispositivo.lat, a.dispositivo.lon]); });
+  const c = await covCanvas(W, H, b, 60), g = c.g, P = c.P;
 
   // cobertura calculada
   const ov = await covLoadImg('data:image/png;base64,' + res.image.png_base64, false);
@@ -1745,6 +1859,16 @@ async function covSnapshot(res, links) {
   g.save(); g.globalAlpha = 0.62; g.imageSmoothingEnabled = false;
   g.drawImage(ov, x1, y1, x2 - x1, y2 - y1);
   g.restore();
+  const [sx, sy] = P(site);
+
+  // perfiles del terreno (líneas punteadas del sitio a cada destino)
+  if (oro) oro.items.forEach(a => {
+    const [ex, ey] = P([a.dispositivo.lat, a.dispositivo.lon]);
+    g.strokeStyle = '#fff'; g.lineWidth = 5; g.setLineDash([]);
+    g.globalAlpha = 0.6; g.beginPath(); g.moveTo(sx, sy); g.lineTo(ex, ey); g.stroke(); g.globalAlpha = 1;
+    g.strokeStyle = covVerdictColor(a); g.lineWidth = 2.5; g.setLineDash([6, 5]);
+    g.beginPath(); g.moveTo(sx, sy); g.lineTo(ex, ey); g.stroke(); g.setLineDash([]);
+  });
 
   // enlaces analizados
   links.forEach((a, i) => {
@@ -1758,213 +1882,399 @@ async function covSnapshot(res, links) {
     g.strokeText(String(i + 1), dx + 9, dy - 7); g.fillStyle = '#111'; g.fillText(String(i + 1), dx + 9, dy - 7);
   });
 
-  // sitio
-  const [sx, sy] = P(site);
+  // sitio calculado
   g.fillStyle = '#a371f7'; g.strokeStyle = '#fff'; g.lineWidth = 3;
   g.beginPath(); g.arc(sx, sy, 8, 0, 2 * Math.PI); g.fill(); g.stroke();
 
-  // leyenda
-  const head = 'Cobertura LoRaWAN (subida)';
-  const rows = res.tiers.map(t => [t.color, `${t.name} · ${t.sf_label}${t.dr ? ' (' + t.dr + ')' : ''}`]);
-  g.font = 'bold 13px sans-serif';
-  let lw = g.measureText(head).width;
-  g.font = '13px sans-serif';
-  rows.forEach(r => { lw = Math.max(lw, 22 + g.measureText(r[1]).width); });
-  lw += 22;
-  const lh = 36 + rows.length * 21;
-  g.fillStyle = 'rgba(255,255,255,.93)'; g.strokeStyle = '#8c959f'; g.lineWidth = 1;
-  g.fillRect(12, 12, lw, lh); g.strokeRect(12.5, 12.5, lw, lh);
-  g.fillStyle = '#111'; g.font = 'bold 13px sans-serif'; g.fillText(head, 22, 32);
-  g.font = '13px sans-serif';
-  rows.forEach(([c, t], i) => {
-    const y = 42 + i * 21;
-    g.fillStyle = c; g.fillRect(22, y, 14, 14);
-    g.fillStyle = '#111'; g.fillText(t, 44, y + 12);
+  // búsqueda de sitio: radio buscado y candidatos (O = punto indicado, 1-3 = propuestos, R = referencia)
+  if (search) {
+    const [cx, cy] = P([search.centro.lat, search.centro.lon]);
+    g.strokeStyle = '#9a6700'; g.lineWidth = 2; g.setLineDash([9, 6]);
+    g.beginPath(); g.arc(cx, cy, search.radio_busqueda_km * 1000 / c.mpp, 0, 2 * Math.PI); g.stroke(); g.setLineDash([]);
+    let onSite = false;
+    covSearchPins(search).forEach(pn => {
+      const [px, py] = P([pn.x.lat, pn.x.lon]);
+      if (Math.hypot(px - sx, py - sy) < 12) onSite = true;
+      covCanvasPin(g, px, py, pn.label, pn.color, 11);
+    });
+    if (onSite) {   // el sitio calculado coincide con un candidato: anillo morado alrededor
+      g.strokeStyle = '#a371f7'; g.lineWidth = 4;
+      g.beginPath(); g.arc(sx, sy, 16, 0, 2 * Math.PI); g.stroke();
+    }
+  }
+
+  // destinos de perfil que no son candidatos de la búsqueda (límite de cobertura, punto elegido, rumbos)
+  if (oro) oro.items.filter(a => !['propuesto', 'indicado'].includes(a.tipo)).forEach(a => {
+    const [ex, ey] = P([a.dispositivo.lat, a.dispositivo.lon]);
+    covCanvasPin(g, ex, ey, a.clave, covProfilePinColor(a), 11);
   });
 
-  // escala gráfica
-  const mpp = 40075016.686 * Math.cos(site.lat * Math.PI / 180) / (256 * Math.pow(2, z));
-  const raw = mpp * 170, pw = Math.pow(10, Math.floor(Math.log10(raw)));
-  const meters = [1, 2, 5].map(k => k * pw).filter(v => v <= raw).pop() || pw;
-  const spx = meters / mpp, slabel = meters >= 1000 ? (meters / 1000) + ' km' : meters + ' m';
-  g.font = '12px sans-serif';
-  g.fillStyle = 'rgba(255,255,255,.9)'; g.fillRect(12, H - 40, spx + g.measureText(slabel).width + 30, 28);
-  g.fillStyle = '#111'; g.fillRect(20, H - 25, spx, 4);
-  g.fillRect(20, H - 31, 2, 10); g.fillRect(20 + spx - 2, H - 31, 2, 10);
-  g.fillText(slabel, 28 + spx, H - 19);
-
-  // norte
-  g.fillStyle = 'rgba(255,255,255,.9)'; g.fillRect(W - 46, 12, 34, 42);
-  g.fillStyle = '#111'; g.beginPath(); g.moveTo(W - 29, 18); g.lineTo(W - 37, 36); g.lineTo(W - 21, 36); g.closePath(); g.fill();
-  g.font = 'bold 12px sans-serif'; g.textAlign = 'center'; g.fillText('N', W - 29, 50); g.textAlign = 'left';
-
-  // atribución
-  const attr = (tiles ? '© OpenStreetMap contributors · ' : 'Mapa base no disponible · ') + 'Terreno: Copernicus DEM GLO-30';
-  g.font = '11px sans-serif';
-  const aw = g.measureText(attr).width + 12;
-  g.fillStyle = 'rgba(255,255,255,.88)'; g.fillRect(W - aw - 4, H - 22, aw, 17);
-  g.fillStyle = '#333'; g.fillText(attr, W - aw + 2, H - 9);
-
-  return {url: cv.toDataURL('image/jpeg', 0.9), basemap: tiles > 0};
+  // leyenda
+  const rows = res.tiers.map(t => [t.color, `${t.name} · ${t.sf_label}${t.dr ? ' (' + t.dr + ')' : ''}`]);
+  if (search) rows.push([(g, x, y) => covCanvasPin(g, x, y, '1', '#1a7f37', 8), 'Sitios propuestos (O = punto indicado)']);
+  const lim = oro && oro.items.find(a => a.tipo === 'limite');
+  if (lim) rows.push([(g, x, y) => covCanvasPin(g, x, y, 'L', covProfilePinColor(lim), 8), 'Límite de la cobertura']);
+  if (oro) rows.push([(g, x, y) => { g.strokeStyle = '#555'; g.lineWidth = 2.5; g.setLineDash([5, 4]);
+    g.beginPath(); g.moveTo(x - 8, y); g.lineTo(x + 8, y); g.stroke(); g.setLineDash([]); }, 'Perfil del terreno']);
+  covCanvasLegend(c, 'Cobertura LoRaWAN (subida)', rows);
+  covCanvasDecor(c, 'Terreno: Copernicus DEM GLO-30');
+  return {url: c.cv.toDataURL('image/jpeg', 0.9), basemap: c.tiles > 0};
 }
 
-function covReportHtml(res, links, snap) {
-  const p = res.params, s = res.site, st = res.stats, lb = res.link_budget, o = cov.opts || {};
-  const gw = cov.gwId ? window._gwMap[cov.gwId] : null;
-  const info = gw && gw.site ? gw.site : null;
-  const lbl = (d, k) => (d && d[k]) || k;
-  const now = new Date().toLocaleString('es-MX', {timeZone: 'America/Mexico_City', dateStyle: 'long', timeStyle: 'short'});
-  const title = gw ? ((info && info.site_name) || gw.name) : `Sitio ${s.lat}, ${s.lon}`;
-  const last = res.tiers[res.tiers.length - 1], first = res.tiers[0];
-  const eq = o.equipo || {};
-  const tierRows = res.tiers.map(t => `<tr>
-      <td><span class="sw" style="background:${t.color}"></span>${esc(t.name)}</td>
-      <td>${esc(t.sf_label)}${t.dr ? ' · ' + esc(t.dr) : ''}</td><td>${t.sens_dbm}</td><td>${t.perdida_max_db}</td>
-      <td>${t.area_km2}</td><td>${t.alcance_tipico_km}</td><td>${t.alcance_max_km}</td><td>${t.alcance_sin_terreno_km}</td></tr>`).join('');
-  const lbRows = lb.por_sf.map(r => `<tr class="${r.permitido ? '' : 'off'}">
-      <td>SF${r.sf}${r.dr ? ' · ' + esc(r.dr) : ''}${r.permitido ? '' : ' (no disponible en subida)'}</td>
-      <td>${r.snr_min_db}</td><td>${r.sens_dbm}</td><td>${r.perdida_max_db}</td></tr>`).join('');
-  const linkHtml = links.map((a, i) => {
-    const col = covVerdictColor(a);
-    return `<div class="avoid link">
-      <h3>${i + 1}. Punto ${a.dispositivo.lat.toFixed(5)}, ${a.dispositivo.lon.toFixed(5)} · ${a.distancia_km} km · rumbo ${a.rumbo_deg}°</h3>
-      <p><span class="verdict" style="background:${col}22;color:${col};border:1px solid ${col}">${esc(a.veredicto)}</span>
-        RSSI previsto <b>${a.rssi_previsto_dbm} dBm</b> → ${a.mejor_sf ? '<b>SF' + a.mejor_sf + (a.mejor_dr ? ' (' + esc(a.mejor_dr) + ')' : '') + '</b>' : '<b>sin cobertura</b>'}
-        · solo terreno (optimista): ${a.rssi_solo_terreno_dbm} dBm</p>
-      ${covProfileSvg(a, true)}
-      ${a.obstaculo ? `<p class="note">${covObstacleText(a)}</p>` : ''}
-      <p class="note">Altura de antena del gateway para línea de vista: <b>${covMastTxt(a.mastil_para_linea_vista_m)}</b> ·
-        para 60 % de Fresnel: <b>${covMastTxt(a.mastil_para_60pct_fresnel_m)}</b>.
-        Dispositivo: terreno ${a.dispositivo.elev_msnm} m s.n.m. + ${a.dispositivo.h_m} m.</p>
-      ${covLossTable(a, 'tbl')}
-    </div>`;
-  }).join('');
-  return `<!DOCTYPE html>
-<html lang="es"><head><meta charset="utf-8">
-<title>Reporte de cobertura LoRaWAN — ${esc(title)}</title>
-<style>
-  body { font-family: 'Segoe UI', Arial, sans-serif; color: #1f2328; margin: 0; background: #eef1f4; }
-  .page { max-width: 1000px; margin: 18px auto; background: #fff; padding: 30px 36px; box-shadow: 0 2px 12px rgba(0,0,0,.08); }
-  h1 { font-size: 22px; margin: 0 0 4px; color: #0b3d91; }
-  h2 { font-size: 15px; margin: 24px 0 8px; color: #0b3d91; border-bottom: 2px solid #e1e4e8; padding-bottom: 4px; }
-  h3 { font-size: 13px; margin: 16px 0 6px; }
-  .sub { color: #57606a; font-size: 12px; }
-  table, .tbl { border-collapse: collapse; width: 100%; font-size: 12px; margin-top: 6px; }
-  th, td { border: 1px solid #d0d7de; padding: 5px 8px; text-align: left; vertical-align: top; }
-  th { background: #f6f8fa; font-weight: 600; }
-  tr.off td { color: #8c959f; }
-  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 10px 0 14px; }
-  .kpi { border: 1px solid #d0d7de; border-radius: 8px; padding: 10px; text-align: center; }
-  .kpi b { display: block; font-size: 22px; color: #0b3d91; }
-  .kpi span { font-size: 11px; color: #57606a; }
-  .map { width: 100%; border: 1px solid #d0d7de; border-radius: 6px; display: block; }
-  .sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: middle; margin-right: 6px; }
-  .note { font-size: 11.5px; color: #57606a; line-height: 1.5; }
-  ul.note { padding-left: 18px; } ul.note li { margin: 3px 0; }
-  .verdict { display: inline-block; padding: 2px 10px; border-radius: 10px; font-weight: 700; font-size: 12px; margin-right: 6px; }
-  .link { border-top: 1px dashed #d0d7de; margin-top: 12px; }
-  .link svg { display: block; max-width: 640px; }
-  .foot { margin-top: 26px; padding-top: 10px; border-top: 1px solid #e1e4e8; font-size: 11px; color: #8c959f; }
-  @page { size: A4; margin: 14mm; }
-  @media print { body { background: #fff; } .page { margin: 0; padding: 0; box-shadow: none; max-width: none; }
-                 h2, h3 { break-after: avoid; } .avoid, table, svg, img { break-inside: avoid; } }
-</style></head>
-<body><div class="page">
-  <h1>Reporte de cobertura LoRaWAN</h1>
-  <div class="sub">${gw ? esc(title) + ' · gateway ' + esc(gw.name) + ' (' + esc(gw.gateway_id) + ') · ' : 'Coordenada manual · '}${s.lat}, ${s.lon} · ${esc(now)} (hora CDMX)</div>
-  ${info && info.address ? `<div class="sub">📍 ${esc(info.address)}</div>` : ''}
-
-  <h2>Resumen</h2>
-  <div class="kpis">
-    <div class="kpi"><b>${st.area_cubierta_km2}</b><span>km² con cobertura (${st.area_cubierta_pct} % de ${st.area_analizada_km2} km² analizados)</span></div>
-    <div class="kpi"><b>${last.alcance_tipico_km} km</b><span>alcance típico continuo (${esc(last.sf_label)})</span></div>
-    <div class="kpi"><b>${first.area_km2}</b><span>km² en ${esc(first.sf_label)} (mejor zona)</span></div>
-    <div class="kpi"><b>${st.area_con_linea_de_vista_pct} %</b><span>del área con vista directa</span></div>
-  </div>
-  <p class="note">Con los supuestos de abajo, un dispositivo ${({exterior: 'en exterior', interior: 'en interior de edificio', registro: 'en registro o pozo'})[p.dev_loc] || ''} de ${p.dev_eirp_dbm} dBm
-    tendría cobertura continua hasta unos <b>${last.alcance_tipico_km} km</b> del gateway (mediana entre direcciones) y zonas aisladas
-    hasta ${last.alcance_max_km} km, ya con ${p.fade_margin_db} dB de margen de reserva.</p>
-  <img class="map" src="${snap.url}" alt="Mapa de cobertura">
-  ${snap.basemap ? '' : '<p class="note">No se pudo cargar el mapa base; se muestra solo la cobertura.</p>'}
-
-  <h2>Zonas de cobertura</h2>
-  <table>
-    <tr><th>Zona</th><th>SF / DR</th><th>Sensibilidad (dBm)</th><th>Pérdida máx. (dB)</th><th>Área (km²)</th>
-        <th>Alcance típico (km)</th><th>Alcance máx. (km)</th><th>Sin terreno (km)</th></tr>
-    ${tierRows}
-  </table>
-
-  <div class="grid">
-    <div class="avoid">
-      <h2>Sitio</h2>
-      <table>
-        <tr><th>Coordenadas</th><td>${s.lat}, ${s.lon}</td></tr>
-        ${info && info.site_name ? `<tr><th>Sitio</th><td>${esc(info.site_name)}</td></tr>` : ''}
-        <tr><th>Terreno (superficie)</th><td>${s.elev_msnm} m s.n.m.</td></tr>
-        <tr><th>Altura de antena</th><td>${s.h_gw_m} m</td></tr>
-        <tr><th>Altura efectiva</th><td>${s.altura_efectiva_m.media} m (${s.altura_efectiva_m.min}–${s.altura_efectiva_m.max} según la dirección)</td></tr>
-        <tr><th>Radio analizado</th><td>${p.radius_km} km · ${st.radiales} radiales · muestra cada ${st.paso_m} m</td></tr>
-      </table>
-    </div>
-    <div class="avoid">
-      <h2>Equipo y parámetros</h2>
-      <table>
-        <tr><th>Gateway</th><td>${esc(eq.gateway || 'Kerlink exterior')} · usada: ${p.sens_sf12_dbm} dBm a SF12</td></tr>
-        <tr><th>Antena</th><td>${esc(eq.antena || '')} · usada: ${p.g_gw_dbi} dBi</td></tr>
-        <tr><th>Cable</th><td>${esc(eq.cable || '')} · usado: ${p.l_cable_db} dB</td></tr>
-        <tr><th>Frecuencia / plan</th><td>${p.freq_mhz} MHz · ${esc(lbl(o.regiones, p.region))}</td></tr>
-        <tr><th>Dispositivo</th><td>PIRE ${p.dev_eirp_dbm} dBm · a ${p.h_dev} m · ${esc(lbl(o.ubicaciones, p.dev_loc))}</td></tr>
-        <tr><th>Entorno</th><td>${esc(lbl(o.entornos, p.env))}</td></tr>
-        <tr><th>Margen de reserva</th><td>${p.fade_margin_db} dB</td></tr>
-      </table>
-    </div>
-  </div>
-
-  <div class="avoid">
-    <h2>Presupuesto de enlace (subida: dispositivo → gateway)</h2>
-    <p class="note">PIRE del dispositivo ${lb.pire_dispositivo_dbm} dBm + antena del gateway ${lb.ganancia_antena_gw_dbi} dBi − cable ${lb.perdida_cable_db} dB
-      − ubicación ${lb.perdida_ubicacion_db} dB − reserva ${lb.margen_reserva_db} dB − sensibilidad = pérdida de trayecto máxima.</p>
-    <table><tr><th>SF / DR</th><th>SNR mínimo (dB)</th><th>Sensibilidad (dBm)</th><th>Pérdida máx. (dB)</th></tr>${lbRows}</table>
-  </div>
-
-  ${links.length ? `<h2>Enlaces analizados</h2>${linkHtml}` : ''}
-
-  <h2>Metodología y supuestos</h2>
-  <ul class="note">${(res.supuestos || []).map(x => '<li>' + esc(x) + '</li>').join('')}</ul>
-
-  <div class="foot">Generado con Gateway Monitor · IotNet · modelo ${esc(res.version || '')}.
-    Mapa base © OpenStreetMap contributors. Terreno: Copernicus DEM GLO-30 (© DLR / Airbus, distribuido por ESA).</div>
-</div></body></html>`;
+// Mapa de la zona de búsqueda: candidatos evaluados coloreados por área y sitios propuestos
+async function covSearchSnapshot(s) {
+  const W = 1100, H = 700;
+  const ctr = L.latLng(s.centro.lat, s.centro.lon);
+  const c = await covCanvas(W, H, ctr.toBounds(s.radio_busqueda_km * 2000 * 1.12), 40), g = c.g, P = c.P;
+  const areas = s.malla.map(m => m[2]);
+  const lo = Math.min(...areas), hi = Math.max(...areas);
+  const r = Math.max(3, Math.min(11, s.malla_m / c.mpp * 0.4));
+  s.malla.forEach(([la, ln, a, casas]) => {
+    const [x, y] = P([la, ln]);
+    g.globalAlpha = casas === false ? 0.3 : 0.9;
+    g.fillStyle = covHeat(hi > lo ? (a - lo) / (hi - lo) : 0.5);
+    g.beginPath(); g.arc(x, y, r, 0, 2 * Math.PI); g.fill();
+  });
+  g.globalAlpha = 1;
+  const [cx, cy] = P(ctr);
+  g.strokeStyle = '#9a6700'; g.lineWidth = 2.5; g.setLineDash([10, 7]);
+  g.beginPath(); g.arc(cx, cy, s.radio_busqueda_km * 1000 / c.mpp, 0, 2 * Math.PI); g.stroke(); g.setLineDash([]);
+  covSearchPins(s).forEach(pn => { const [x, y] = P([pn.x.lat, pn.x.lon]); covCanvasPin(g, x, y, pn.label, pn.color, 13); });
+  const dot = col => (g, x, y) => { g.fillStyle = col; g.beginPath(); g.arc(x, y, 6, 0, 2 * Math.PI); g.fill(); };
+  const rows = [[dot(covHeat(1)), `Candidato con más área (${hi.toFixed(0)} km²)`],
+                [dot(covHeat(0)), `Candidato con menos área (${lo.toFixed(0)} km²)`]];
+  if (s.calles && s.calles.verificado) rows.push([(g, x, y) => { g.globalAlpha = .3; dot(covHeat(.5))(g, x, y); g.globalAlpha = 1; },
+                                                  'Sin calles con casas a 150 m']);
+  rows.push([(g, x, y) => covCanvasPin(g, x, y, 'O', '#57606a', 8), 'Punto indicado']);
+  rows.push([(g, x, y) => covCanvasPin(g, x, y, '1', '#1a7f37', 8), 'Sitios propuestos 1 a 3']);
+  covCanvasLegend(c, `Búsqueda de sitio · radio ${s.radio_busqueda_km} km`, rows);
+  covCanvasDecor(c, 'Candidatos evaluados con el modelo de terreno');
+  return {url: c.cv.toDataURL('image/jpeg', 0.9), basemap: c.tiles > 0};
 }
 
-async function covReport(mode) {
-  if (!cov.result) { covMsg('Primero calcula una cobertura.', true); return; }
-  const w = mode === 'print' ? window.open('', '_blank') : null;
-  if (mode === 'print' && !w) { covMsg('El navegador bloqueó la ventana del reporte; permite ventanas emergentes para este sitio.', true); return; }
-  if (w) w.document.write('<p style="font-family:sans-serif;padding:20px">Generando reporte…</p>');
-  covMsg('⏳ Generando el reporte con el mapa…');
+// ── Búsqueda del mejor sitio cercano ──
+function covSearchFor(res) {   // la búsqueda vigente si el sitio calculado cae dentro de ella
+  const s = cov.search;
+  if (!s || !res) return null;
+  const d = map.distance([res.site.lat, res.site.lon], [s.centro.lat, s.centro.lon]);
+  return d <= s.radio_busqueda_km * 1000 + 1000 ? s : null;
+}
+
+function covSearchPins(s) {
+  const pins = [{label: 'O', x: s.original, color: '#57606a', title: 'Punto indicado'}];
+  (s.sitios || []).forEach(x => pins.push({label: String(x.id), x, color: x.id === 1 ? '#1a7f37' : '#1f6feb',
+                                           title: 'Sitio alternativo ' + x.id}));
+  if (s.referencia) pins.push({label: 'R', x: s.referencia, color: '#9a6700', title: 'Referencia (sin calles cerca)'});
+  return pins;
+}
+
+function covClearSearchLayers() { cov.searchLayers.forEach(l => l.remove()); cov.searchLayers = []; }
+
+function covClearSearch() {
+  covClearSearchLayers();
+  cov.search = null;
+  if (!cov.searching) document.getElementById('cov-search').innerHTML = '';
+}
+
+async function runSearch() {
+  if (cov.searching) return;
+  const lat = parseFloat(document.getElementById('cov-lat').value);
+  const lon = parseFloat(document.getElementById('cov-lon').value);
+  if (!isFinite(lat) || !isFinite(lon)) {
+    covMsg('Indica la coordenada alrededor de la cual buscar: elige un gateway, escríbela o márcala en el mapa.', true); return;
+  }
+  try { await covLoadOptions(); } catch(e) { covMsg('❌ ' + esc(e.message), true); return; }
+  const params = covReadParams();
+  localStorage.setItem('gw_cov_params', JSON.stringify(params));
+  const km = parseFloat(document.getElementById('cov-search-km').value) || 2;
+  const mustCover = document.getElementById('cov-search-cover').checked;
+  covClearSearch(); covMsg('');
+  cov.searching = true;
+  const btn = document.getElementById('cov-search-btn');
+  btn.disabled = true; btn.textContent = 'Buscando…';
+  const box = document.getElementById('cov-search');
+  const show = (stage, p) => {
+    box.innerHTML = `<div class="cov-busy">⏳ ${esc(stage || 'Buscando…')}
+      <div class="cov-prog"><div style="width:${Math.round(Math.max(0.03, p || 0) * 100)}%"></div></div></div>`;
+  };
+  show('Iniciando la búsqueda…', 0);
+  box.scrollIntoView({behavior: 'smooth', block: 'nearest'});
   try {
-    const snap = await covSnapshot(cov.result, cov.links);
-    const html = covReportHtml(cov.result, cov.links, snap);
-    if (w) {
-      w.document.open(); w.document.write(html); w.document.close();
-      setTimeout(() => { try { w.focus(); w.print(); } catch(e) {} }, 700);
-    } else {
-      const gw = cov.gwId ? window._gwMap[cov.gwId] : null;
-      const base = ((gw && ((gw.site && gw.site.site_name) || gw.name)) || `${cov.result.site.lat}_${cov.result.site.lon}`)
-        .normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^\w.-]+/g, '_');
-      const stamp = new Date().toLocaleString('sv-SE', {timeZone: 'America/Mexico_City'}).slice(0, 16).replace(/[-: ]/g, '');
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob([html], {type: 'text/html;charset=utf-8'}));
-      a.download = `reporte_cobertura_${base}_${stamp}.html`;
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    const {job} = await covPost('/coverage/search', {lat, lon, params, search_km: km, must_cover: mustCover});
+    const t0 = Date.now();
+    let st = null;
+    for (let fails = 0;;) {
+      await new Promise(r => setTimeout(r, 1500));
+      if (Date.now() - t0 > 8 * 60 * 1000) throw new Error('La búsqueda tardó demasiado; inténtalo de nuevo o con un radio menor.');
+      try { st = await covGet('/coverage/search/' + encodeURIComponent(job)); fails = 0; }
+      catch(e) { if (/sesión|ya no existe/.test(e.message) || ++fails >= 4) throw e; continue; }
+      if (st.state !== 'running') break;
+      show(st.stage, st.progress);
     }
-    covMsg(snap.basemap ? '' : 'Reporte generado sin mapa base (no se pudieron cargar las teselas de OpenStreetMap).', !snap.basemap);
+    if (st.state === 'error') throw new Error(st.error || 'La búsqueda falló');
+    cov.search = st.result;
+    covDrawSearch(st.result);
+    box.innerHTML = covSearchHtml(st.result);
+    box.scrollIntoView({behavior: 'smooth', block: 'start'});
+    if (cov.result && covSearchFor(cov.result)) runProfiles();
   } catch(e) {
-    if (w) w.close();
+    box.innerHTML = `<div class="cov-err">❌ ${esc(e.message)}</div>`;
+  } finally {
+    cov.searching = false; btn.disabled = false; btn.textContent = '🎯 Buscar mejor sitio';
+  }
+}
+
+function covHeat(t) { return `hsl(${Math.round(225 - 170 * t)}, 85%, ${Math.round(48 + 10 * t)}%)`; }
+
+function covDrawSearch(s) {
+  covClearSearchLayers();
+  const c = [s.centro.lat, s.centro.lon];
+  cov.searchLayers.push(L.circle(c, {radius: s.radio_busqueda_km * 1000, color: '#f0c040', weight: 1.5,
+                                     dashArray: '6,6', fill: false, interactive: false}).addTo(map));
+  const areas = s.malla.map(m => m[2]);
+  const lo = Math.min(...areas), hi = Math.max(...areas);
+  s.malla.forEach(([la, ln, a, casas]) => {
+    const t = hi > lo ? (a - lo) / (hi - lo) : 0.5;
+    cov.searchLayers.push(L.circleMarker([la, ln], {radius: 3.5, stroke: false, fillColor: covHeat(t),
+                                                    fillOpacity: casas === false ? 0.25 : 0.85, interactive: false}).addTo(map));
+  });
+  covSearchPins(s).forEach(pn => {
+    const x = pn.x;
+    const gain = pn.label !== 'O' && x.ganancia_pct != null ? ` (${x.ganancia_pct > 0 ? '+' : ''}${x.ganancia_pct} %)` : '';
+    const tip = `<b>${esc(pn.title)}</b><br>${x.area_km2} km² con cobertura${gain}<br>` +
+                `terreno ${x.elev_msnm} m s.n.m. · alcance típico ${x.alcance_tipico_km} km<br><i>Clic para calcular su cobertura</i>`;
+    cov.searchLayers.push(L.marker([x.lat, x.lon], {
+        icon: L.divIcon({className: '', html: `<div class="cov-pin" style="background:${pn.color}">${pn.label}</div>`,
+                         iconSize: [22, 22], iconAnchor: [11, 11]}),
+        zIndexOffset: 1000, keyboard: false})
+      .bindTooltip(tip, {direction: 'top', offset: [0, -10]})
+      .on('click', () => covUseSite(x.lat, x.lon))
+      .addTo(map));
+  });
+  const panel = document.getElementById('cov-panel');
+  const panelW = panel.classList.contains('open') ? panel.offsetWidth : 0;
+  map.fitBounds(L.latLng(c).toBounds(s.radio_busqueda_km * 2600),
+    {paddingTopLeft: [20, 20], paddingBottomRight: [panelW + 20, 20]});
+}
+
+function covSearchHtml(s) {
+  const showCalles = !!(s.calles && s.calles.verificado);
+  const calles = x => x.calles_cerca ? '<span style="color:#56d364" title="Calle con casas a 150 m o menos">✓</span>'
+                                     : '<span style="color:#6e7681" title="Sin calles mapeadas a 150 m o menos">—</span>';
+  const rows = covSearchPins(s).map(pn => {
+    const x = pn.x, isO = pn.label === 'O';
+    const gain = isO ? '—' : x.ganancia_pct == null ? 'n/d' : `${x.ganancia_pct > 0 ? '+' : ''}${Math.round(x.ganancia_pct)} %`;
+    const gcol = isO || x.ganancia_pct == null ? '#8b949e'
+      : x.ganancia_pct >= 10 ? '#56d364' : x.ganancia_pct > -10 ? '#e1e4e8' : '#f85149';
+    return `<tr class="${pn.label === '1' ? 'cov-best' : ''}">
+      <td style="padding-right:2px"><span class="cov-pin" style="background:${pn.color};width:18px;height:18px;font-size:10px;cursor:default;box-shadow:none" title="${esc(pn.title)}">${pn.label}</span></td>
+      <td>${isO ? 'Punto indicado' : `${x.dist_m} m ${esc(x.rumbo)}`}
+        <a href="${esc(x.maps_url)}" target="_blank" rel="noopener" title="Abrir en Google Maps" style="text-decoration:none">🗺</a>
+        <div style="font-size:.64rem;color:#6e7681">${Math.round(x.elev_msnm)} m s.n.m.</div></td>
+      <td class="cov-num">${x.area_km2}</td>
+      <td class="cov-num" style="color:${gcol};font-weight:600">${gain}</td>
+      <td class="cov-num">${x.alcance_tipico_km}</td>
+      ${showCalles ? `<td style="text-align:center">${calles(x)}</td>` : ''}
+      <td style="text-align:right"><button class="btn-sm cov-sbtn" onclick="covUseSite(${x.lat}, ${x.lon})" title="Calcular la cobertura completa de este sitio">Ver</button></td></tr>`;
+  }).join('');
+  return `
+    <div class="sp-section-title">Mejor sitio cercano · radio ${s.radio_busqueda_km} km</div>
+    <div class="cov-note" style="color:#e1e4e8;font-size:.78rem">${esc(s.conclusion)}</div>
+    <table class="cov-table">
+      <tr><th></th><th>Ubicación</th><th style="text-align:right">km²</th><th style="text-align:right">vs. O</th>
+        <th style="text-align:right" title="Alcance típico">Alc. km</th>${showCalles ? '<th title="Calle con casas a 150 m o menos">Calles</th>' : ''}<th></th></tr>
+      ${rows}
+    </table>
+    <div class="cov-hint">Área con cobertura dentro del mismo círculo de ${s.zona_km} km alrededor del punto indicado.
+      «Ver» (o clic en el marcador) calcula la cobertura completa de ese sitio; luego puedes bajar su reporte.</div>
+    ${(s.notas || []).map(n => `<div class="cov-note">⚠️ ${esc(n)}</div>`).join('')}
+    <details class="cov-details"><summary>Cómo se buscó</summary>
+      <ul class="cov-note">${(s.metodo || []).map(x => '<li>' + esc(x) + '</li>').join('')}</ul></details>
+    <div class="cov-hint" style="margin-top:6px">${s.candidatos_evaluados} puntos evaluados · malla de ${s.malla_m} m ·
+      ${s.cache ? 'resultado guardado' : s.segundos + ' s'} ·
+      <a href="#" onclick="covClearSearch();runProfiles();return false" style="color:#58a6ff">quitar búsqueda</a></div>`;
+}
+
+function covUseSite(lat, lon) {
+  if (cov.busy) { covMsg('Espera a que termine el cálculo en curso.', true); return; }
+  const gw = covGateways().find(g => map.distance([+g.latitude, +g.longitude], [lat, lon]) < 5);
+  document.getElementById('cov-gw').value = gw ? gw.gateway_id : '';
+  document.getElementById('cov-lat').value = (+lat).toFixed(6);
+  document.getElementById('cov-lon').value = (+lon).toFixed(6);
+  runCoverage();
+}
+
+// ── Perfiles del terreno: del sitio a los sitios propuestos y al límite de la cobertura ──
+function covProfilePinColor(a) { return a.tipo === 'cardinal' ? '#57606a' : '#8250df'; }
+
+function covProfileTargets(res) {
+  const t = [], s = covSearchFor(res);
+  const far = x => map.distance([x.lat, x.lon], [res.site.lat, res.site.lon]) >= 30;
+  if (s) {
+    if (far(s.original)) t.push({lat: s.original.lat, lon: s.original.lon, clave: 'O', etiqueta: 'Punto indicado',
+                                 nombre: 'el punto indicado', tipo: 'indicado'});
+    (s.sitios || []).forEach(x => {
+      if (far(x)) t.push({lat: x.lat, lon: x.lon, clave: String(x.id), etiqueta: 'Sitio propuesto ' + x.id,
+                          nombre: 'el sitio propuesto ' + x.id, tipo: 'propuesto'});
+    });
+  } else {   // sin búsqueda: los cuatro rumbos a la distancia de planeación del entorno
+    const km = ((cov.opts && cov.opts.orografia && cov.opts.orografia.radio_planeacion_km) || {})[res.params.env] || 5;
+    const k = 111320, la = res.site.lat, lo = res.site.lon, cl = Math.cos(la * Math.PI / 180);
+    [['N', 'norte', 1, 0], ['E', 'este', 0, 1], ['S', 'sur', -1, 0], ['O', 'oeste', 0, -1]].forEach(([c, n, dn, de]) =>
+      t.push({lat: +(la + dn * km * 1000 / k).toFixed(6), lon: +(lo + de * km * 1000 / (k * cl)).toFixed(6), clave: c,
+              etiqueta: `${n[0].toUpperCase() + n.slice(1)} (${km} km)`, nombre: 'el ' + n, tipo: 'cardinal'}));
+  }
+  const lim = cov.oroLim || res.limite_cobertura;
+  if (lim && far(lim)) t.push(cov.oroLim
+    ? {lat: lim.lat, lon: lim.lon, clave: 'L', etiqueta: 'Punto elegido (L)', nombre: 'el punto elegido', tipo: 'elegido'}
+    : {lat: lim.lat, lon: lim.lon, clave: 'L', etiqueta: 'Límite de cobertura', nombre: 'el límite de la cobertura', tipo: 'limite'});
+  return t;
+}
+
+// Calcula (o reutiliza) los perfiles del sitio actual; devuelve {key, data} o null
+async function runProfiles(force) {
+  const res = cov.result;
+  if (!res) return null;
+  const targets = covProfileTargets(res);
+  const key = JSON.stringify([res.site.lat, res.site.lon, res.params, targets]);
+  if (!force && cov.oro && cov.oro.key === key) return cov.oro;
+  if (!force && cov.oroRun && cov.oroRun.key === key) return cov.oroRun.promise;
+  const box = document.getElementById('cov-oro');
+  box.innerHTML = '<div class="cov-busy">⏳ Calculando perfiles del terreno…</div>';
+  const promise = (async () => {
+    try {
+      const d = await covPost('/coverage/orography', {lat: res.site.lat, lon: res.site.lon, params: res.params, targets});
+      if (cov.result !== res) return null;   // cambió el sitio mientras tanto
+      cov.oro = {key, data: d};
+      covDrawProfiles(d);
+      box.innerHTML = covProfilesHtml(d);
+      return cov.oro;
+    } catch(e) {
+      if (cov.result === res) box.innerHTML = `<div class="cov-err">❌ Perfiles del terreno: ${esc(e.message)}</div>`;
+      return null;
+    } finally {
+      if (cov.oroRun && cov.oroRun.key === key) cov.oroRun = null;
+    }
+  })();
+  cov.oroRun = {key, promise};
+  return promise;
+}
+
+function covClearProfiles() { cov.oroLayers.forEach(l => l.remove()); cov.oroLayers = []; }
+
+function covDrawProfiles(d) {
+  covClearProfiles();
+  const s = [d.centro.lat, d.centro.lon];
+  d.items.forEach(a => {
+    const e = [a.dispositivo.lat, a.dispositivo.lon];
+    // contorno blanco debajo: la línea se distingue aun sobre la mancha de cobertura del mismo color
+    cov.oroLayers.push(L.polyline([s, e], {color: '#fff', weight: 5, opacity: .6, interactive: false}).addTo(map));
+    cov.oroLayers.push(L.polyline([s, e], {color: covVerdictColor(a), weight: 2.5, opacity: .95, dashArray: '6,6',
+                                           interactive: false}).addTo(map));
+    if (['propuesto', 'indicado'].includes(a.tipo)) return;   // ya tienen su marcador de la búsqueda
+    cov.oroLayers.push(L.marker(e, {
+        icon: L.divIcon({className: '', html: `<div class="cov-pin" style="background:${covProfilePinColor(a)};width:20px;height:20px;font-size:10px">${esc(a.clave)}</div>`,
+                         iconSize: [20, 20], iconAnchor: [10, 10]}),
+        zIndexOffset: 900, keyboard: false})
+      .bindTooltip(`<b>${esc(a.etiqueta)}</b><br>${a.distancia_km} km al ${esc(a.rumbo)} · ${esc(a.veredicto)}<br>` +
+                   `${a.rssi_previsto_dbm} dBm previstos · ${a.mejor_sf ? 'SF' + a.mejor_sf : 'sin cobertura'}<br><i>Clic para ver el perfil</i>`,
+                   {direction: 'top', offset: [0, -10]})
+      .on('click', () => covShowProfile(a.clave))
+      .addTo(map));
+  });
+}
+
+function covProfilesHtml(d) {
+  const short = a => a.veredicto.startsWith('LIBRE') ? 'libre' : a.veredicto.startsWith('LÍNEA') ? 'Fresnel invadido' : 'obstruido';
+  const cards = d.items.map(a => `
+    <div class="cov-oro-card" onclick="covShowProfile('${esc(a.clave)}')" title="Ver el detalle de este perfil">
+      <div class="cov-oro-h"><b>${esc(a.clave)}</b> · ${esc(a.etiqueta)}</div>
+      <div class="cov-oro-s">${a.distancia_km} km ${esc(a.rumbo)} · <span style="color:${covVerdictColor(a)}">${short(a)}</span> · ${a.rssi_previsto_dbm} dBm</div>
+      ${covProfileSvgCore(a, false, false)}
+    </div>`).join('');
+  const tipos = new Set(d.items.map(a => a.tipo));
+  const lim = d.items.find(a => a.tipo === 'limite' || a.tipo === 'elegido');
+  const hacia = tipos.has('propuesto') || tipos.has('indicado') ? 'los sitios propuestos' : 'los cuatro rumbos';
+  return `
+    <div class="sp-section-title">⛰ Perfiles del terreno</div>
+    <div class="cov-hint">Del sitio hacia ${hacia}${lim ? (lim.tipo === 'limite' ? ' y al límite de la cobertura (L, el punto más lejano con cobertura continua)' : ' y al punto elegido (L)') : ''}. Clic en un perfil para ver su detalle; salen en el reporte.</div>
+    <div class="cov-oro-grid">${cards}</div>
+    <div class="cov-actions">
+      <button class="btn-sm" onclick="covStartPick('lim')" title="Elegir en el mapa otro destino para el perfil L">📍 Mover el punto L</button>
+      ${cov.oroLim ? '<button class="btn-sm" onclick="covResetLim()">↺ L al límite de cobertura</button>' : ''}
+    </div>`;
+}
+
+function covShowProfile(clave) {
+  const a = cov.oro && cov.oro.data.items.find(x => x.clave === clave);
+  if (!a) return;
+  const box = document.getElementById('cov-link');
+  box.innerHTML = covLinkHtml(a, `Perfil ${a.clave} · ${a.etiqueta}`);
+  box.scrollIntoView({behavior: 'smooth', block: 'start'});
+}
+
+function covResetLim() { cov.oroLim = null; runProfiles(true); }
+
+// ── Reporte ejecutivo en Word / PDF (se arma en el servidor) ──
+async function covProfilePng(a) {   // perfil del enlace como PNG nítido (4x) para el reporte
+  const svg = covProfileSvgCore(a, true, true);
+  if (!svg) return null;
+  const im = await covLoadImg('data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg), false);
+  const k = 4, cv = document.createElement('canvas');
+  cv.width = 350 * k; cv.height = 170 * k;
+  cv.getContext('2d').drawImage(im, 0, 0, cv.width, cv.height);
+  return cv.toDataURL('image/png').split(',')[1];
+}
+
+async function covReportFile(fmt) {
+  const res = cov.result, search = covSearchFor(res);
+  const oro = await runProfiles(false);   // perfiles vigentes para este sitio y esta búsqueda
+  const snap = await covSnapshot(res, cov.links, search, oro && oro.data);
+  const ssnap = search ? await covSearchSnapshot(search).catch(() => null) : null;
+  const profiles = [], oroProfiles = [];
+  for (const a of cov.links) profiles.push(await covProfilePng(a).catch(() => null));
+  if (oro) for (const a of oro.data.items) oroProfiles.push(await covProfilePng(a).catch(() => null));
+  const gw = cov.gwId ? (window._gwMap || {})[cov.gwId] : null;
+  const info = (gw && gw.site) || {};
+  const body = {
+    format: fmt,
+    result: Object.assign({}, res, {image: {bounds: res.image.bounds, size: res.image.size}}),
+    links: cov.links.map(a => Object.assign({}, a, {perfil: undefined})),
+    search,
+    gateway: gw ? {name: gw.name || '', id: gw.gateway_id || cov.gwId, site_name: info.site_name || '', address: info.address || ''} : null,
+    map_jpeg: snap.url.split(',')[1], basemap: snap.basemap, profiles,
+    orography: oro ? Object.assign({}, oro.data, {items: oro.data.items.map(a => Object.assign({}, a, {perfil: undefined}))}) : null,
+    orography_profiles: oroProfiles,
+    search_map_jpeg: ssnap ? ssnap.url.split(',')[1] : null,
+  };
+  const r = await fetch(API + '/coverage/report', {method: 'POST', headers: authHeaders(), body: JSON.stringify(body)});
+  if (r.status === 401) { doLogout(); throw new Error('La sesión expiró'); }
+  if (!r.ok) {
+    let d = null; try { d = await r.json(); } catch(e) {}
+    throw new Error((d && d.detail) ? (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)) : ('HTTP ' + r.status));
+  }
+  const cd = r.headers.get('Content-Disposition') || '';
+  const m = cd.match(/filename\*=UTF-8''([^;]+)/i) || cd.match(/filename="([^"]+)"/i);
+  return {blob: await r.blob(), filename: m ? decodeURIComponent(m[1]) : `Reporte_cobertura.${fmt}`, basemap: snap.basemap};
+}
+
+async function covReport(fmt) {
+  if (!cov.result) { covMsg('Primero calcula una cobertura.', true); return; }
+  if (cov.reporting) return;
+  cov.reporting = true;
+  covMsg(`⏳ Generando el reporte ejecutivo en ${fmt === 'pdf' ? 'PDF' : 'Word'} con el mapa…`);
+  try {
+    const f = await covReportFile(fmt);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(f.blob); a.download = f.filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+    covMsg(f.basemap ? `✅ Reporte descargado: ${esc(f.filename)}`
+      : `Reporte descargado sin mapa base (no se pudieron cargar las teselas de OpenStreetMap): ${esc(f.filename)}`, !f.basemap);
+  } catch(e) {
     covMsg('❌ No se pudo generar el reporte: ' + esc(e.message), true);
+  } finally {
+    cov.reporting = false;
   }
 }
 

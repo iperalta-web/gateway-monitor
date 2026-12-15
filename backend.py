@@ -21,9 +21,11 @@ from zoneinfo import ZoneInfo
 import requests as http_requests
 from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
+from typing import Optional
+from urllib.parse import quote
 
 try:  # cobertura LoRa con terreno; si faltan numpy/rasterio el monitor sigue funcionando
     import lora_coverage
@@ -31,6 +33,13 @@ try:  # cobertura LoRa con terreno; si faltan numpy/rasterio el monitor sigue fu
 except Exception as _e:
     lora_coverage = None
     COVERAGE_IMPORT_ERROR = str(_e)
+
+try:  # reporte ejecutivo en Word / PDF (python-docx, reportlab)
+    import coverage_report
+    REPORT_IMPORT_ERROR = None
+except Exception as _e:
+    coverage_report = None
+    REPORT_IMPORT_ERROR = str(_e)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("gw-monitor")
@@ -947,6 +956,107 @@ def api_coverage_calc(body: CoverageBody, user=Depends(require_auth)):
 def api_coverage_link(body: LinkBody, user=Depends(require_auth)):
     lc = _coverage_module()
     return _coverage_call("el enlace", lc.analyze_link, body.gw_lat, body.gw_lon, body.dev_lat, body.dev_lon, body.params)
+
+# Orografía: perfiles de terreno y línea de vista desde el sitio hacia los puntos dados (sitios propuestos, punto
+# fuera de cobertura…); sin puntos, hacia N, E, S y O a dist_km (vacío = radio de planeación del entorno)
+class OrographyBody(BaseModel):
+    lat: float
+    lon: float
+    params: dict = {}
+    dist_km: Optional[float] = None
+    targets: Optional[list] = None
+
+@app.post("/coverage/orography")
+def api_coverage_orography(body: OrographyBody, user=Depends(require_auth)):
+    lc = _coverage_module()
+    return _coverage_call("los perfiles del terreno", lc.orography, body.lat, body.lon, body.params, body.dist_km,
+                          body.targets)
+
+# Búsqueda del mejor sitio: tarea en segundo plano (en el plan gratis de Render puede tardar más de un minuto)
+class SearchBody(BaseModel):
+    lat: float
+    lon: float
+    params: dict = {}
+    search_km: float = 2.0
+    must_cover: bool = False
+
+_search_jobs: dict = {}
+_search_jobs_lock = threading.Lock()
+
+@app.post("/coverage/search")
+def api_coverage_search(body: SearchBody, user=Depends(require_auth)):
+    lc = _coverage_module()
+    _coverage_call("la búsqueda", lc.validate_search, body.lat, body.lon, body.params, body.search_km)
+    job = {"id": secrets.token_urlsafe(9), "state": "running", "stage": "En cola…", "progress": 0.0,
+           "result": None, "error": None, "t0": time.time()}
+    with _search_jobs_lock:
+        for k in [k for k, j in _search_jobs.items() if time.time() - j["t0"] > 1800]:
+            _search_jobs.pop(k, None)
+        _search_jobs[job["id"]] = job
+
+    def progress(stage, frac):
+        job["stage"], job["progress"] = stage, round(float(frac), 2)
+
+    def run():
+        try:
+            job["result"] = lc.search_sites(body.lat, body.lon, body.params, body.search_km, body.must_cover, progress)
+            job["state"] = "done"
+            log.info(f"Búsqueda de sitio por {user['username']}: {job['result'].get('segundos')} s, "
+                     f"caché={job['result'].get('cache')}")
+        except lc.CoverageError as e:
+            job["error"], job["state"] = str(e), "error"
+        except Exception as e:
+            log.exception("Falló la búsqueda de sitio")
+            job["error"], job["state"] = f"No se pudo completar la búsqueda: {e}", "error"
+
+    threading.Thread(target=run, daemon=True, name="coverage-search").start()
+    return {"job": job["id"]}
+
+@app.get("/coverage/search/{job_id}")
+def api_coverage_search_status(job_id: str, user=Depends(require_auth)):
+    job = _search_jobs.get(job_id)
+    if not job:
+        raise HTTPException(404, "La búsqueda ya no existe (el servidor se reinició o expiró); vuelve a lanzarla")
+    out = {k: job[k] for k in ("state", "stage", "progress", "error")}
+    out["segundos"] = round(time.time() - job["t0"], 1)
+    if job["state"] == "done":
+        out["result"] = job["result"]
+    return out
+
+# Reporte ejecutivo (Word / PDF) con lo que el navegador ya tiene calculado más la imagen del mapa
+class ReportBody(BaseModel):
+    format: str = "pdf"
+    result: dict
+    links: list = []
+    search: Optional[dict] = None
+    gateway: Optional[dict] = None
+    map_jpeg: Optional[str] = None
+    basemap: bool = True
+    profiles: list = []
+    orography: Optional[dict] = None
+    orography_profiles: list = []
+    search_map_jpeg: Optional[str] = None
+
+@app.post("/coverage/report")
+def api_coverage_report(body: ReportBody, user=Depends(require_auth)):
+    if coverage_report is None:
+        raise HTTPException(503, f"El generador de reportes no está disponible en el servidor: {REPORT_IMPORT_ERROR}")
+    fmt = (body.format or "").lower()
+    if fmt not in coverage_report.FORMATS:
+        raise HTTPException(400, "Formato de reporte inválido (docx o pdf)")
+    payload = body.model_dump() if hasattr(body, "model_dump") else body.dict()
+    labels = lora_coverage.options() if lora_coverage else {}
+    try:
+        data, filename = coverage_report.build(payload, fmt, labels)
+    except coverage_report.ReportError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        log.exception("Falló el reporte de cobertura")
+        raise HTTPException(500, f"No se pudo generar el reporte: {e}")
+    log.info(f"Reporte de cobertura {fmt} generado por {user['username']}: {len(data) // 1024} KB")
+    return Response(content=data, media_type=coverage_report.FORMATS[fmt], headers={
+        "Content-Disposition": f"attachment; filename=\"{filename}\"; filename*=UTF-8''{quote(filename)}",
+        "Cache-Control": "no-store"})
 
 # ─── Static ────────────────────────────────────────────────────────────────────
 

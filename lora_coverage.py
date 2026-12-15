@@ -23,6 +23,8 @@ import threading
 import time
 import zlib
 from collections import OrderedDict
+from concurrent.futures import (FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as FuturesTimeout,
+                                wait as futures_wait)
 
 import numpy as np
 import requests
@@ -37,7 +39,7 @@ except Exception as e:  # sin rasterio el resto del monitor sigue funcionando
 
 log = logging.getLogger("gw-monitor.coverage")
 
-MODEL_VERSION = "lora-terrain-2"
+MODEL_VERSION = "lora-terrain-4"
 RE = 6371000.0
 KRE = (4.0 / 3.0) * RE
 RAD = math.pi / 180.0
@@ -90,6 +92,18 @@ EQUIPMENT = {
 
 HAAT_BAND = (3000.0, 15000.0)
 N_RAYS = 180
+COMPASS8 = ["N", "NE", "E", "SE", "S", "SO", "O", "NO"]
+
+# Búsqueda del mejor sitio cercano
+SEARCH_KM = {"default": 2.0, "min": 0.5, "max": 5.0}
+COARSE_RAYS, FINE_RAYS = 24, 72   # resolución de la criba y del afinado (el cálculo completo usa N_RAYS)
+N_FINALISTS, N_SITES = 5, 3
+STREET_R = 150.0                  # "con casas": calle residencial de OpenStreetMap a <= 150 m (como Siting.ts)
+STREETS_BUDGET_S = 30.0           # espera máxima a Overpass, contada desde que empieza la búsqueda
+OVERPASS_URLS = ("https://overpass-api.de/api/interpreter",          # servidores públicos: se consultan en
+                 "https://maps.mail.ru/osm/tools/overpass/api/interpreter",  # paralelo porque se saturan seguido
+                 "https://overpass.kumi.systems/api/interpreter",
+                 "https://overpass.private.coffee/api/interpreter")
 
 
 class CoverageError(ValueError):
@@ -505,50 +519,84 @@ def compute_coverage(lat, lon, raw_params: dict | None) -> dict:
     return {**res, "cache": False}
 
 
-def _compute_coverage(lat: float, lon: float, p: dict) -> dict:
-    t0 = time.time()
-    R = p["radius_km"] * 1000.0
-    lam = 299.792458 / p["freq_mhz"]
-    L = max(R, HAAT_BAND[1])
-    step = max(30.0, R / 400.0)
-    s_full = np.arange(0.0, L + step * 0.5, step)
-    s = s_full[s_full <= R + 1e-6]
-    ck = np.arange(2, len(s), 2)
+def _clearance(Z: np.ndarray, zs: np.ndarray, s: np.ndarray, ck: np.ndarray, p: dict, lam: float) -> np.ndarray:
+    """Despeje mínimo / radio de la 1a zona de Fresnel, por radial y punto de control.
+
+    Z: (radiales, n) cota del terreno a lo largo de cada radial (columna 0 = sitio).
+    zs: (radiales,) cota de la antena del gateway. El dispositivo va en cada punto de control s[ck].
+    """
     D = s[ck]
-    theta = np.arange(N_RAYS) * (2 * math.pi / N_RAYS)
-    north = np.cos(theta)[:, None] * s_full[None, :]
-    east = np.sin(theta)[:, None] * s_full[None, :]
-    lats, lons = _offset(lat, lon, east, north)
-
-    south_b, west_b, north_b, east_b = _bbox_along(lat, lon, [_offset(lat, lon, L, L), _offset(lat, lon, -L, -L)])
-    dem = Dem(south_b, west_b, north_b, east_b)
-    t_dem = time.time() - t0
-    Zf = dem.sample(lats, lons)
-    z0 = float(dem.sample(np.array([lat]), np.array([lon]))[0])
-    Zf[:, 0] = z0
-    band = (s_full >= HAAT_BAND[0]) & (s_full <= HAAT_BAND[1])
-    hb = _hb_eff(z0, p, Zf[:, band])
-    Z = Zf[:, :len(s)]
-
-    # geometría común a todos los radiales: dispositivo en cada punto de control, obstáculos en cada muestra
     g_gw, g_dev = guards(p)
     d1 = s[None, :]
     d2 = D[:, None] - d1
     valid = (d1 >= g_gw) & (d2 >= g_dev)
-    frac = d1 / D[:, None]
-    bulge = d1 * d2 / (2 * KRE)
-    inv_f1 = np.where(valid, 1.0 / np.sqrt(np.where(valid, lam * d1 * d2 / D[:, None], 1.0)), 0.0)
-    zs = z0 + p["h_gw"]
-    ratio = np.empty((N_RAYS, len(D)))
-    for r in range(N_RAYS):
-        zr = Z[r]
-        zp = zr[ck] + p["h_dev"]
-        clear = zs + (zp - zs)[:, None] * frac - (zr[None, :] + bulge)
-        q = np.where(valid, clear * inv_f1, np.inf)
-        ratio[r] = q.min(axis=1)
+    frac = (d1 / D[:, None]).astype(np.float32)
+    bulge = (d1 * d2 / (2 * KRE)).astype(np.float32)
+    inv_f1 = np.where(valid, 1.0 / np.sqrt(np.where(valid, lam * d1 * d2 / D[:, None], 1.0)), 0.0).astype(np.float32)
+    m, n = valid.shape
+    z32 = np.asarray(Z, dtype=np.float32)
+    zs32 = np.asarray(zs, dtype=np.float32)
+    zp_all = z32[:, ck] + np.float32(p["h_dev"])
+    out = np.empty((z32.shape[0], m))
+    chunk = max(1, int(3_000_000 // (m * n)))  # radiales por bloque: acota la memoria (Render: 512 MB)
+    for a in range(0, z32.shape[0], chunk):
+        b = min(z32.shape[0], a + chunk)
+        zsr = zs32[a:b, None, None]
+        clear = zsr + (zp_all[a:b, :, None] - zsr) * frac[None] - (z32[a:b, None, :] + bulge[None])
+        out[a:b] = np.where(valid[None], clear * inv_f1[None], np.inf).min(axis=2)
+    return out
 
-    pl = path_loss(D[None, :], ratio, hb[:, None], p)
-    rssi = device_side_db(p) - pl["total"]
+
+def _polar_many(dem: "Dem", lat_s, lon_s, p: dict, n_rays: int, step: float, R: float, on_chunk=None) -> dict:
+    """Potencia recibida en una malla polar (radiales x puntos de control) alrededor de uno o varios sitios."""
+    lat_s = np.atleast_1d(np.asarray(lat_s, dtype=float))
+    lon_s = np.atleast_1d(np.asarray(lon_s, dtype=float))
+    lam = 299.792458 / p["freq_mhz"]
+    L = max(R, HAAT_BAND[1])
+    s_full = np.arange(0.0, L + step * 0.5, step)
+    s = s_full[s_full <= R + 1e-6]
+    ck = np.arange(2, len(s), 2)
+    D = s[ck]
+    theta = np.arange(n_rays) * (2 * math.pi / n_rays)
+    north = np.cos(theta)[:, None] * s_full[None, :]
+    east = np.sin(theta)[:, None] * s_full[None, :]
+    band = (s_full >= HAAT_BAND[0]) & (s_full <= HAAT_BAND[1])
+    n_sites = len(lat_s)
+    z0 = dem.sample(lat_s, lon_s)
+    rssi = np.empty((n_sites, n_rays, len(D)))
+    ratio = np.empty((n_sites, n_rays, len(D)))
+    hb = np.empty((n_sites, n_rays))
+    side = device_side_db(p)
+    per = max(1, int(150_000 // (n_rays * len(s_full))))  # sitios por bloque
+    for a in range(0, n_sites, per):
+        b = min(n_sites, a + per)
+        c = b - a
+        la = lat_s[a:b, None, None] + north[None] / M_LAT
+        lo = lon_s[a:b, None, None] + east[None] / (M_LAT * np.cos(lat_s[a:b] * RAD))[:, None, None]
+        Zf = dem.sample(la, lo)
+        Zf[:, :, 0] = z0[a:b, None]
+        hb_c = _hb_eff(z0[a:b, None], p, Zf[:, :, band])
+        rat = _clearance(Zf[:, :, :len(s)].reshape(c * n_rays, len(s)), np.repeat(z0[a:b] + p["h_gw"], n_rays),
+                         s, ck, p, lam).reshape(c, n_rays, len(D))
+        pl = path_loss(D[None, None, :], rat, hb_c[:, :, None], p)
+        rssi[a:b] = side - pl["total"]
+        ratio[a:b] = rat
+        hb[a:b] = hb_c
+        if on_chunk:
+            on_chunk(b / n_sites)
+    return {"D": D, "theta": theta, "rssi": rssi, "ratio": ratio, "hb": hb, "z0": z0, "step": step}
+
+
+def _compute_coverage(lat: float, lon: float, p: dict) -> dict:
+    t0 = time.time()
+    R = p["radius_km"] * 1000.0
+    L = max(R, HAAT_BAND[1])
+    step = max(30.0, R / 400.0)
+    dem = Dem(*_bbox_along(lat, lon, [_offset(lat, lon, L, L), _offset(lat, lon, -L, -L)]))
+    t_dem = time.time() - t0
+    pol = _polar_many(dem, lat, lon, p, N_RAYS, step, R)
+    D, theta = pol["D"], pol["theta"]
+    rssi, ratio, hb, z0 = pol["rssi"][0], pol["ratio"][0], pol["hb"][0], float(pol["z0"][0])
     sens = sensitivities(p)
     tier = _assign_tiers(rssi, p, sens)
 
@@ -575,6 +623,32 @@ def _compute_coverage(lat: float, lon: float, p: dict) -> dict:
             "radio_equivalente_km": round(math.sqrt(area / math.pi) / 1000, 2),
             "alcance_sin_terreno_km": round(fr, 2),
         })
+
+    # alcance de la zona más amplia por rumbo (8 sectores de 45°)
+    cov_all = tier >= 0
+    reach_c = _continuous_reach(cov_all, D)
+    reach_a = np.where(cov_all, D[None, :], 0.0).max(axis=1)
+    sector = np.floor(((np.degrees(theta) + 22.5) % 360) / 45).astype(int)
+    por_rumbo = []
+    for k, name in enumerate(COMPASS8):
+        m = sector == k
+        por_rumbo.append({
+            "rumbo": name,
+            "alcance_tipico_km": round(float(np.median(reach_c[m])) / 1000, 2),
+            "alcance_max_km": round(float(reach_a[m].max()) / 1000, 2),
+            "area_km2": round(float((cov_all[m] * ring[None, :]).sum()) / 1e6, 2),
+        })
+
+    # límite de la cobertura: el punto más lejano de la cobertura continua (radial de mayor alcance)
+    limite = None
+    i_lim = int(np.argmax(reach_c))
+    d_lim = float(reach_c[i_lim])
+    if d_lim > 0:
+        az = float(theta[i_lim])
+        la, lo = _offset(lat, lon, math.sin(az) * d_lim, math.cos(az) * d_lim)
+        limite = {"lat": round(float(la), 6), "lon": round(float(lo), 6), "dist_km": round(d_lim / 1000, 2),
+                  "rumbo_deg": round(math.degrees(az) % 360, 1), "rumbo": _compass(math.degrees(az)),
+                  "borde_del_analisis": bool(d_lim >= R - 1.5 * step)}
 
     # imagen: se interpola la potencia recibida en (rumbo, distancia) y se clasifica por píxel
     N = int(np.clip(round(2 * R / 50.0), 300, 800))
@@ -617,6 +691,8 @@ def _compute_coverage(lat: float, lon: float, p: dict) -> dict:
             "bounds": [[lat - dlat, lon - dlon], [lat + dlat, lon + dlon]], "size": N,
         },
         "tiers": tiers_out,
+        "por_rumbo": por_rumbo,
+        "limite_cobertura": limite,
         "link_budget": lb,
         "stats": {
             "area_analizada_km2": round(math.pi * R * R / 1e6, 1),
@@ -811,10 +887,503 @@ def analyze_link(gw_lat, gw_lon, dev_lat, dev_lon, raw_params: dict | None) -> d
     }
 
 
+# ─── Búsqueda del mejor sitio cercano ──────────────────────────────────────────
+
+def _compass(deg: float) -> str:
+    return COMPASS8[int(((deg + 22.5) % 360) // 45)]
+
+
+def _best_sf(rssi: float, p: dict) -> int | None:
+    sens = sensitivities(p)
+    for sf in range(7, REGIONS[p["region"]]["tiers"][-1] + 1):
+        if rssi - p["fade_margin_db"] >= sens[sf]:
+            return sf
+    return None
+
+
+def _quick_link(dem: "Dem", gw_lat: float, gw_lon: float, dev_lat: float, dev_lon: float,
+                p: dict) -> tuple[float, float] | None:
+    """RSSI previsto (dBm) y despeje/F1 de un enlace: el núcleo de analyze_link, sobre un terreno ya cargado."""
+    d = distance_m(gw_lat, gw_lon, dev_lat, dev_lon)
+    if d < 30:
+        return None
+    lam = 299.792458 / p["freq_mhz"]
+    east_u = (dev_lon - gw_lon) * M_LAT * math.cos(gw_lat * RAD) / d
+    north_u = (dev_lat - gw_lat) * M_LAT / d
+    s = np.linspace(0.0, d, int(math.ceil(d / max(15.0, d / 1500.0))) + 1)
+    z = dem.sample(*_offset(gw_lat, gw_lon, east_u * s, north_u * s))
+    sh = np.arange(HAAT_BAND[0], HAAT_BAND[1] + 1, 100.0)
+    hb = float(_hb_eff(float(z[0]), p, dem.sample(*_offset(gw_lat, gw_lon, east_u * sh, north_u * sh))))
+    g_gw, g_dev = guards(p)
+    d1 = s[1:-1]
+    d2 = d - d1
+    valid = (d1 >= g_gw) & (d2 >= g_dev)
+    zs, zp = z[0] + p["h_gw"], z[-1] + p["h_dev"]
+    c = zs + (zp - zs) * d1 / d - (z[1:-1] + d1 * d2 / (2 * KRE))
+    q = np.where(valid, c / np.sqrt(np.maximum(lam * d1 * d2 / d, 1e-9)), np.inf)
+    ratio = float(q.min()) if q.size else math.inf
+    pl = path_loss(np.array([d]), np.array([ratio]), np.array([hb]), p)
+    return device_side_db(p) - float(pl["total"][0]), ratio
+
+
+_streets_cache: "OrderedDict[tuple, np.ndarray]" = OrderedDict()
+
+
+def _overpass_try(url: str, query: str, timeout_s: float) -> tuple[dict | None, str | None]:
+    """Una consulta a un servidor Overpass: (datos, None) o (None, motivo del fallo)."""
+    try:
+        r = requests.post(url, data={"data": query}, headers={"User-Agent": UA, "Accept": "application/json"},
+                          timeout=(6, max(5.0, timeout_s)))
+    except requests.Timeout:
+        return None, "tiempo agotado"
+    except requests.RequestException:
+        return None, "sin conexión"
+    if r.status_code in (429, 502, 503, 504):
+        return None, "saturados"
+    if r.status_code != 200 or "json" not in r.headers.get("Content-Type", ""):
+        return None, "con fallas"  # algunos espejos devuelven 200 con una página de error
+    try:
+        data = r.json()
+    except ValueError:
+        return None, "con fallas"
+    if "error" in str(data.get("remark", "")).lower():
+        return None, "tiempo agotado"
+    return data, None
+
+
+def _streets(lat0: float, lon0: float, radius_m: float, budget_s: float = 35.0) -> tuple[np.ndarray | None, str | None]:
+    """Puntos (m al este, m al norte del origen) cada ~25 m sobre las calles residenciales de OpenStreetMap.
+    A Overpass solo va la caja de coordenadas. Los servidores públicos se saturan seguido: se consulta a todos en
+    paralelo y gana la primera respuesta válida; si fallan rápido se reintenta una vez, sin pasar de budget_s
+    segundos. Si nadie responde, la búsqueda sigue sin este filtro."""
+    key = (round(lat0, 4), round(lon0, 4), int(radius_m))
+    if key in _streets_cache:
+        _streets_cache.move_to_end(key)
+        return _streets_cache[key], None
+    kx = M_LAT * math.cos(lat0 * RAD)
+    dlat, dlon = radius_m / M_LAT, radius_m / kx
+    query = (f'[out:json][timeout:25];way["highway"~"^(residential|living_street)$"]'
+             f'({lat0 - dlat:.5f},{lon0 - dlon:.5f},{lat0 + dlat:.5f},{lon0 + dlon:.5f});out skel geom qt;')
+    deadline = time.time() + budget_s
+    errs: list[str] = []
+    data = None
+    pool = ThreadPoolExecutor(max_workers=len(OVERPASS_URLS), thread_name_prefix="overpass")
+    try:
+        for attempt in range(2):
+            left = deadline - time.time()
+            if left < 8:
+                break
+            if attempt:
+                time.sleep(3.0)
+                left -= 3.0
+            pending = {pool.submit(_overpass_try, u, query, min(25.0, left - 1)) for u in OVERPASS_URLS}
+            while pending and data is None:
+                done, pending = futures_wait(pending, timeout=max(0.1, deadline - time.time()),
+                                             return_when=FIRST_COMPLETED)
+                if not done:  # se acabó el tiempo
+                    errs.append("tiempo agotado")
+                    break
+                for f in done:
+                    d, err = f.result()
+                    if d is not None and data is None:
+                        data = d
+                    elif err:
+                        errs.append(err)
+            if data is not None or time.time() >= deadline:
+                break
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)  # las consultas que sigan en curso se descartan
+    if data is None:
+        return None, "servidores de Overpass " + " / ".join(dict.fromkeys(errs or ["sin respuesta"]))
+    pts = []
+    for el in data.get("elements", []):
+        geom = [g for g in (el.get("geometry") or []) if g and "lat" in g and "lon" in g]
+        if not geom:
+            continue
+        xy = np.array([[(g["lon"] - lon0) * kx, (g["lat"] - lat0) * M_LAT] for g in geom])
+        pts.append(xy[:1])
+        if len(xy) > 1:  # densifica cada tramo a ~25 m
+            seg = np.diff(xy, axis=0)
+            nsub = np.maximum(1, np.ceil(np.hypot(seg[:, 0], seg[:, 1]) / 25.0).astype(int))
+            idx = np.repeat(np.arange(len(seg)), nsub)
+            t = (np.arange(nsub.sum()) - np.repeat(np.cumsum(nsub) - nsub, nsub) + 1) / np.repeat(nsub, nsub)
+            pts.append(xy[idx] + seg[idx] * t[:, None])
+    arr = np.concatenate(pts) if pts else np.zeros((0, 2))
+    _streets_cache[key] = arr
+    while len(_streets_cache) > 8:
+        _streets_cache.popitem(last=False)
+    return arr, None
+
+
+def _near(points: np.ndarray | None, e: np.ndarray, n: np.ndarray, r: float, cell: float = 25.0) -> np.ndarray | None:
+    """Qué puntos (e, n) tienen algún punto de calle a <= r metros (rejilla dilatada, sin matrices enormes)."""
+    if points is None:
+        return None
+    if len(points) == 0 or len(e) == 0:
+        return np.zeros(len(e), dtype=bool)
+    x0, y0 = e.min() - r - cell, n.min() - r - cell
+    W = int((e.max() + r + cell - x0) // cell) + 1
+    H = int((n.max() + r + cell - y0) // cell) + 1
+    occ = np.zeros((H, W), dtype=bool)
+    ix = np.floor((points[:, 0] - x0) / cell).astype(int)
+    iy = np.floor((points[:, 1] - y0) / cell).astype(int)
+    ok = (ix >= 0) & (ix < W) & (iy >= 0) & (iy < H)
+    occ[iy[ok], ix[ok]] = True
+    near = np.zeros_like(occ)
+    k = int(math.ceil(r / cell))
+    for dy in range(-k, k + 1):
+        for dx in range(-k, k + 1):
+            if (dx * dx + dy * dy) * cell * cell > r * r:
+                continue
+            near[max(0, dy):H + min(0, dy), max(0, dx):W + min(0, dx)] |= \
+                occ[max(0, -dy):H + min(0, -dy), max(0, -dx):W + min(0, -dx)]
+    return near[np.floor((n - y0) / cell).astype(int), np.floor((e - x0) / cell).astype(int)]
+
+
+def _site_metrics(pol: dict, p: dict, R: float, off_e: np.ndarray, off_n: np.ndarray) -> dict:
+    """Métricas por sitio; las áreas se miden dentro de la zona de interés (radio R alrededor del origen),
+    para comparar a todos los candidatos sobre la misma zona."""
+    D, theta = pol["D"], pol["theta"]
+    n_sites, n_rays, _ = pol["rssi"].shape
+    tier = _assign_tiers(pol["rssi"], p, sensitivities(p))
+    edges = np.concatenate([[0.0], (D[:-1] + D[1:]) / 2, [R]])
+    ring = (math.pi / n_rays) * (edges[1:] ** 2 - edges[:-1] ** 2)
+    xe = off_e[:, None, None] + np.sin(theta)[None, :, None] * D[None, None, :]
+    yn = off_n[:, None, None] + np.cos(theta)[None, :, None] * D[None, None, :]
+    w = ring[None, None, :] * ((xe ** 2 + yn ** 2) <= R * R)
+    cov = tier >= 0
+    reach = _continuous_reach(cov.reshape(n_sites * n_rays, -1), D).reshape(n_sites, n_rays)
+    return {
+        "area": (cov * w).sum(axis=(1, 2)) / 1e6,
+        "best": ((tier == 0) * w).sum(axis=(1, 2)) / 1e6,
+        "los": ((pol["ratio"] >= 0) * w).sum(axis=(1, 2)) / np.maximum(w.sum(axis=(1, 2)), 1.0) * 100,
+        "reach_typ": np.median(reach, axis=1) / 1000,
+        "reach_max": np.where(cov, D[None, None, :], 0.0).max(axis=(1, 2)) / 1000,
+        "hb": pol["hb"].mean(axis=1),
+        "z0": pol["z0"],
+    }
+
+
+def validate_search(lat, lon, raw_params: dict | None, search_km) -> tuple[float, float, dict, float]:
+    p = normalize(raw_params)
+    lat, lon = parse_point(lat, lon, "el punto de búsqueda")
+    try:
+        km = float(search_km)
+    except (TypeError, ValueError):
+        raise CoverageError("Radio de búsqueda inválido")
+    if not (math.isfinite(km) and SEARCH_KM["min"] <= km <= SEARCH_KM["max"]):
+        raise CoverageError(f"El radio de búsqueda debe estar entre {SEARCH_KM['min']:g} y {SEARCH_KM['max']:g} km")
+    return lat, lon, p, km
+
+
+def search_sites(lat, lon, raw_params: dict | None, search_km=SEARCH_KM["default"], must_cover: bool = False,
+                 progress=None) -> dict:
+    """Mejores sitios para el gateway alrededor de un punto. progress(etapa, fracción) informa el avance."""
+    lat, lon, p, km = validate_search(lat, lon, raw_params, search_km)
+    prog = progress or (lambda stage, frac: None)
+    key = _cache_key("search", round(lat, 6), round(lon, 6), p, km, bool(must_cover))
+    hit = _cache_get(key)
+    if hit:
+        return {**hit, "cache": True}
+    prog("En espera de otro cálculo en curso…", 0.0)
+    with _compute_lock:
+        hit = _cache_get(key)
+        if hit:
+            return {**hit, "cache": True}
+        res = _search(lat, lon, p, km * 1000.0, bool(must_cover), prog)
+        if res["calles"]["verificado"]:  # si Overpass falló, la siguiente búsqueda lo reintenta
+            _cache_put(key, res)
+    return {**res, "cache": False}
+
+
+def _search(lat0: float, lon0: float, p: dict, Rs: float, must_cover: bool, prog) -> dict:
+    t0 = time.time()
+    R = p["radius_km"] * 1000.0
+    g = max(100.0, Rs / 12.0)  # paso de la malla de candidatos
+    # las calles se piden en paralelo mientras se carga el terreno y se evalúa la malla
+    pool = ThreadPoolExecutor(max_workers=1)
+    streets_job = pool.submit(_streets, lat0, lon0, Rs + STREET_R + 2 * g)
+    pool.shutdown(wait=False)
+    ext = Rs + max(R, HAAT_BAND[1])
+    prog("Cargando el terreno de la zona…", 0.03)
+    dem = Dem(*_bbox_along(lat0, lon0, [_offset(lat0, lon0, ext, ext), _offset(lat0, lon0, -ext, -ext)]))
+    t_dem = time.time() - t0
+
+    # malla de candidatos en m al este / norte del punto indicado; el primero es el propio punto
+    k = int(math.floor(Rs / g + 1e-9))
+    E, N = np.meshgrid(np.arange(-k, k + 1) * g, np.arange(-k, k + 1) * g)
+    keep = E ** 2 + N ** 2 <= Rs ** 2 + 1e-6
+    ce, cn = E[keep].ravel(), N[keep].ravel()
+    order = np.argsort(np.hypot(ce, cn), kind="stable")
+    ce, cn = ce[order], cn[order]
+    n_c = len(ce)
+    clat, clon = _offset(lat0, lon0, ce, cn)
+
+    stage = f"Evaluando {n_c} puntos candidatos con el terreno…"
+    prog(stage, 0.15)
+    step_c = max(60.0, R / 125.0)
+    met = _site_metrics(_polar_many(dem, clat, clon, p, COARSE_RAYS, step_c, R,
+                                    on_chunk=lambda f: prog(stage, 0.15 + 0.5 * f)), p, R, ce, cn)
+    score = met["area"] + 1e-3 * met["best"]
+
+    prog("Revisando calles residenciales cercanas (OpenStreetMap)…", 0.66)
+    try:
+        pts, street_err = streets_job.result(timeout=max(1.0, STREETS_BUDGET_S - (time.time() - t0)))
+    except FuturesTimeout:
+        pts, street_err = None, "servidores de Overpass sin respuesta a tiempo"
+    casas = _near(pts, ce, cn, STREET_R)
+    use_casas = casas is not None and bool(casas[1:].any())
+
+    def covers_origin(e: float, n: float) -> bool:
+        la, lo = _offset(lat0, lon0, e, n)
+        q = _quick_link(dem, la, lo, lat0, lon0, p)
+        return q is None or _best_sf(q[0], p) is not None
+
+    notes = []
+    eligible = np.ones(n_c, dtype=bool)
+    eligible[0] = False  # el punto indicado se reporta aparte
+    if casas is None:
+        notes.append(f"No se pudo consultar OpenStreetMap ({street_err}): los sitios no tienen verificadas las "
+                     "calles cercanas; revisa la imagen satelital antes de proponerlos.")
+    elif use_casas:
+        eligible &= casas
+    else:
+        notes.append("No hay calles residenciales mapeadas cerca de los candidatos: se proponen puntos sin "
+                     "verificar caserío (revisa la imagen satelital).")
+    covers = None
+    if must_cover:
+        prog("Revisando qué candidatos dan cobertura al punto indicado…", 0.71)
+        covers = np.array([covers_origin(ce[i], cn[i]) for i in range(n_c)])
+        if (eligible & covers).any():
+            eligible &= covers
+        else:
+            notes.append("Ningún candidato daría cobertura al punto indicado con estos parámetros; "
+                         "se ordenan solo por área.")
+            covers = None
+
+    # finalistas separados entre sí, afinados con sus 8 vecinos a media malla
+    sep = max(2 * g, Rs / 4.0)
+    finalists: list[int] = []
+    for i in np.argsort(-score, kind="stable"):
+        if eligible[i] and all(math.hypot(ce[i] - ce[j], cn[i] - cn[j]) >= sep for j in finalists):
+            finalists.append(int(i))
+            if len(finalists) == N_FINALISTS:
+                break
+    prog("Afinando los mejores puntos…", 0.75)
+    h = g / 2.0
+    offs = [(dx, dy) for dx in (-h, 0.0, h) for dy in (-h, 0.0, h) if dx or dy]
+    refined = [(float(ce[i]), float(cn[i]), None if casas is None else bool(casas[i])) for i in finalists]
+    if finalists:
+        ne = np.array([ce[i] + dx for i in finalists for dx, _ in offs])
+        nn = np.array([cn[i] + dy for i in finalists for _, dy in offs])
+        nlat, nlon = _offset(lat0, lon0, ne, nn)
+        nmet = _site_metrics(_polar_many(dem, nlat, nlon, p, COARSE_RAYS, step_c, R), p, R, ne, nn)
+        nscore = nmet["area"] + 1e-3 * nmet["best"]
+        ncasas = _near(pts, ne, nn, STREET_R)
+        for f, i in enumerate(finalists):
+            block = range(f * len(offs), (f + 1) * len(offs))
+            for j in sorted(block, key=lambda j: -nscore[j]):
+                if nscore[j] <= score[i]:
+                    break
+                if ne[j] ** 2 + nn[j] ** 2 > Rs ** 2 or (use_casas and not ncasas[j]):
+                    continue
+                if covers is not None and not covers_origin(ne[j], nn[j]):
+                    continue
+                refined[f] = (float(ne[j]), float(nn[j]), None if ncasas is None else bool(ncasas[j]))
+                break
+
+    # referencia: lo mejor que permite el relieve aunque no haya calles cerca (no se propone para instalar)
+    ref_i = None
+    if use_casas:
+        mask = ~casas
+        mask[0] = False
+        if covers is not None:
+            mask &= covers
+        if mask.any():
+            j = int(np.argmax(np.where(mask, score, -np.inf)))
+            if score[j] > 1.1 * max([score[i] for i in finalists] or [0.0]):
+                ref_i = j
+
+    prog("Calculando con más detalle los mejores sitios…", 0.82)
+    step_f = max(40.0, R / 250.0)
+    fe = np.array([0.0] + [r[0] for r in refined] + ([float(ce[ref_i])] if ref_i is not None else []))
+    fn = np.array([0.0] + [r[1] for r in refined] + ([float(cn[ref_i])] if ref_i is not None else []))
+    flat, flon = _offset(lat0, lon0, fe, fn)
+    fm = _site_metrics(_polar_many(dem, flat, flon, p, FINE_RAYS, step_f, R), p, R, fe, fn)
+    zone_km2 = math.pi * R * R / 1e6
+    base = float(fm["area"][0])
+
+    def site(j: int, calles, sid: int | None = None) -> dict:
+        e, n = float(fe[j]), float(fn[j])
+        la, lo = float(flat[j]), float(flon[j])
+        d = math.hypot(e, n)
+        a = float(fm["area"][j])
+        brg = (math.degrees(math.atan2(e, n)) + 360) % 360
+        o = {
+            "lat": round(la, 6), "lon": round(lo, 6), "elev_msnm": round(float(fm["z0"][j]), 1),
+            "dist_m": int(round(d)), "rumbo_deg": int(round(brg)) % 360 if d >= 1 else None,
+            "rumbo": _compass(brg) if d >= 1 else None,
+            "area_km2": round(a, 2), "area_pct": round(a / zone_km2 * 100, 1),
+            "mejor_zona_km2": round(float(fm["best"][j]), 2),
+            "alcance_tipico_km": round(float(fm["reach_typ"][j]), 2),
+            "alcance_max_km": round(float(fm["reach_max"][j]), 2),
+            "vista_directa_pct": round(float(fm["los"][j]), 1),
+            "altura_efectiva_m": round(float(fm["hb"][j]), 1),
+            "calles_cerca": calles,
+            "maps_url": f"https://www.google.com/maps/search/?api=1&query={la:.6f},{lo:.6f}",
+        }
+        if sid is not None:
+            o["id"] = sid
+        if j > 0:
+            o["ganancia_km2"] = round(a - base, 2)
+            o["ganancia_pct"] = round((a - base) / base * 100, 1) if base >= 0.05 else None
+            q = _quick_link(dem, la, lo, lat0, lon0, p)
+            if q is not None:
+                sf = _best_sf(q[0], p)
+                o["punto_indicado"] = {"rssi_dbm": round(q[0], 1), "mejor_sf": sf, "cubierto": sf is not None}
+        return o
+
+    ranked = sorted(range(1, 1 + len(refined)), key=lambda j: -(fm["area"][j] + 1e-3 * fm["best"][j]))
+    sites = [site(j, refined[j - 1][2], k + 1) for k, j in enumerate(ranked[:N_SITES])]
+    ref = None
+    if ref_i is not None and fm["area"][-1] > 1.05 * max([s["area_km2"] for s in sites] or [0.0]):
+        ref = site(len(fe) - 1, False)
+
+    if not sites:
+        concl = "No se encontraron candidatos que cumplan los criterios dentro del radio de búsqueda."
+    else:
+        b = sites[0]
+        gp = b.get("ganancia_pct")
+        where = f"a {b['dist_m']} m al {b['rumbo']} ({b['elev_msnm']:,.0f} m s.n.m.)"
+        if gp is None or gp >= 10:
+            concl = (f"El sitio 1, {where}, cubriría {b['area_km2']:.1f} km²"
+                     + (f": {gp:+.0f} % frente al punto indicado ({base:.1f} km²)." if gp is not None
+                        else f", frente a {base:.1f} km² del punto indicado."))
+        else:
+            concl = (f"Ningún candidato{' con calles cercanas' if use_casas else ''} mejora el punto indicado en más "
+                     f"de 10 % (el mejor, {where}, cambia {gp:+.0f} %): el punto ya está entre los mejores de la zona.")
+
+    metodo = [
+        f"Malla de {n_c} puntos cada {g:.0f} m dentro de {Rs / 1000:g} km del punto indicado, evaluados con el mismo "
+        f"modelo de cobertura a resolución reducida ({COARSE_RAYS} radiales, muestra cada {step_c:.0f} m).",
+        f"Los {len(finalists)} mejores, separados al menos {sep:.0f} m, se afinaron con sus vecinos a {h:.0f} m y se "
+        f"recalcularon con {FINE_RAYS} radiales cada {step_f:.0f} m; el cálculo completo de un sitio "
+        f"({N_RAYS} radiales) puede variar unos puntos porcentuales.",
+        f"Todas las áreas se miden sobre la misma zona de interés: círculo de {R / 1000:g} km alrededor del punto "
+        "indicado.",
+        f"Misma antena en todos los candidatos: {p['h_gw']:g} m sobre la superficie del modelo (en edificios altos "
+        "el techo ya está incluido).",
+    ]
+    if casas is not None:
+        metodo.append(f"Instalable = con una calle residencial de OpenStreetMap a {STREET_R:.0f} m o menos (indicio de "
+                      "casas o edificios con energía). En zonas mal mapeadas puede faltar caserío real.")
+    if must_cover:
+        metodo.append("Solo se consideran candidatos que, con estos parámetros, darían cobertura al punto indicado.")
+    metodo.append("Antes de decidir, confirma en sitio energía, acceso, estructura para el mástil y permiso del "
+                  "propietario.")
+
+    return {
+        "version": MODEL_VERSION,
+        "centro": {"lat": round(lat0, 6), "lon": round(lon0, 6)},
+        "radio_busqueda_km": Rs / 1000, "zona_km": R / 1000, "zona_km2": round(zone_km2, 1),
+        "cubrir_punto": must_cover, "malla_m": int(round(g)), "separacion_m": int(round(sep)),
+        "candidatos_evaluados": int(n_c + len(finalists) * len(offs)),
+        "calles": {"verificado": casas is not None, "radio_m": STREET_R, "error": street_err,
+                   "con_calles": None if casas is None else int(casas.sum()),
+                   "fuente": "OpenStreetMap (calles residenciales)"},
+        "original": site(0, None if casas is None else bool(casas[0])),
+        "sitios": sites,
+        "referencia": ref,
+        "malla": [[round(float(a), 6), round(float(b), 6), round(float(x), 1),
+                   None if casas is None else bool(casas[i])]
+                  for i, (a, b, x) in enumerate(zip(clat, clon, met["area"]))],
+        "conclusion": concl,
+        "notas": notes,
+        "metodo": metodo,
+        "params": p,
+        "resolucion": {"criba": {"radiales": COARSE_RAYS, "paso_m": round(step_c, 1)},
+                       "afinado": {"radiales": FINE_RAYS, "paso_m": round(step_f, 1)}},
+        "dem": {"teselas": dem.tiles, "teselas_mar": dem.sea, "segundos_terreno": round(t_dem, 1)},
+        "segundos": round(time.time() - t0, 1),
+    }
+
+
+# ─── Orografía: perfiles hacia los 4 puntos cardinales ─────────────────────────
+
+PLAN_RADIUS_KM = {"urbano": 2.0, "suburbano": 5.0, "rural": 12.0, "los": 12.0}  # radio de planeación por gateway
+OROGRAPHY_DIRS = (("N", "norte", 0.0), ("E", "este", 90.0), ("S", "sur", 180.0), ("O", "oeste", 270.0))
+OROGRAPHY_KM = {"min": 0.5, "max": 20.0}
+
+
+MAX_PROFILE_TARGETS = 6
+
+
+def orography(lat, lon, raw_params: dict | None, dist_km=None, targets: list | None = None) -> dict:
+    """Perfiles de terreno y línea de vista desde el sitio hacia otros puntos, para ver el relieve que lo rodea.
+    targets: [{lat, lon, clave, etiqueta, nombre, tipo}] (sitios propuestos, punto fuera de cobertura…); sin
+    targets se usan N, E, S y O a dist_km (por omisión, el radio de planeación del entorno)."""
+    p = normalize(raw_params)
+    lat, lon = parse_point(lat, lon, "el sitio")
+    pts = []
+    km = None
+    if targets:
+        if not isinstance(targets, list) or len(targets) > MAX_PROFILE_TARGETS:
+            raise CoverageError(f"Se aceptan hasta {MAX_PROFILE_TARGETS} puntos para los perfiles")
+        for t in targets:
+            if not isinstance(t, dict):
+                raise CoverageError("Punto de perfil inválido")
+            tlat, tlon = parse_point(t.get("lat"), t.get("lon"), "un punto del perfil")
+            if distance_m(lat, lon, tlat, tlon) < 30:
+                continue  # es el propio sitio
+            label = str(t.get("etiqueta") or t.get("clave") or "Punto")[:60]
+            pts.append((str(t.get("clave") or "")[:3], label, str(t.get("nombre") or label.lower())[:60],
+                        str(t.get("tipo") or "punto")[:12], tlat, tlon))
+        if not pts:
+            raise CoverageError("Ningún punto de perfil está a más de 30 m del sitio")
+        criterio = "puntos elegidos"
+    else:
+        if dist_km in (None, "", 0, "auto"):
+            km = PLAN_RADIUS_KM.get(p["env"], 5.0)
+            criterio = f"radio de planeación para entorno {p['env'] if p['env'] != 'los' else 'de solo terreno'}"
+        else:
+            try:
+                km = float(dist_km)
+            except (TypeError, ValueError):
+                raise CoverageError("Distancia de los perfiles inválida")
+            if not (OROGRAPHY_KM["min"] <= km <= OROGRAPHY_KM["max"]):
+                raise CoverageError(f"La distancia de los perfiles debe estar entre {OROGRAPHY_KM['min']:g} y "
+                                    f"{OROGRAPHY_KM['max']:g} km")
+            criterio = "distancia elegida"
+        for code, name, az in OROGRAPHY_DIRS:
+            dlat, dlon = _offset(lat, lon, math.sin(az * RAD) * km * 1000.0, math.cos(az * RAD) * km * 1000.0)
+            pts.append((code, f"{name.capitalize()} ({km:g} km)", f"el {name}", "cardinal", float(dlat), float(dlon)))
+    t0 = time.time()
+    items = []
+    for clave, label, name, tipo, tlat, tlon in pts:
+        a = analyze_link(lat, lon, tlat, tlon, raw_params)
+        terr, dist = a["perfil"]["terreno_m"], a["perfil"]["dist_km"]
+        site_z = a["gateway"]["elev_msnm"]
+        i_max = int(np.argmax(terr[1:])) + 1 if len(terr) > 1 else 0
+        a.update({
+            "clave": clave, "etiqueta": label, "nombre": name, "tipo": tipo, "rumbo": _compass(a["rumbo_deg"]),
+            "relieve": {"cota_sitio_msnm": site_z, "cota_extremo_msnm": a["dispositivo"]["elev_msnm"],
+                        "cota_max_msnm": round(float(terr[i_max]), 1), "cota_max_a_km": round(float(dist[i_max]), 2),
+                        "cota_min_msnm": round(float(min(terr)), 1),
+                        "desnivel_max_m": round(float(terr[i_max]) - site_z, 1)},
+        })
+        items.append(a)
+    return {"version": MODEL_VERSION, "centro": {"lat": lat, "lon": lon}, "dist_km": km, "criterio": criterio,
+            "params": p, "items": items, "segundos": round(time.time() - t0, 1)}
+
+
 def options() -> dict:
     return {
         "defaults": DEFAULTS, "limits": LIMITS, "equipo": EQUIPMENT,
         "regiones": {k: v["label"] for k, v in REGIONS.items()},
         "entornos": ENVIRONMENTS, "ubicaciones": DEVICE_LOCATION_LABELS,
+        "busqueda": {"radios_km": [1, 2, 3, 5], "default_km": SEARCH_KM["default"],
+                     "min_km": SEARCH_KM["min"], "max_km": SEARCH_KM["max"]},
+        "orografia": {"radio_planeacion_km": PLAN_RADIUS_KM, "distancias_km": [1, 2, 3, 5, 10],
+                      "min_km": OROGRAPHY_KM["min"], "max_km": OROGRAPHY_KM["max"]},
         "disponible": rasterio is not None, "error": RASTERIO_ERROR,
     }
