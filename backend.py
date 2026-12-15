@@ -1032,6 +1032,7 @@ class ReportBody(BaseModel):
     gateway: Optional[dict] = None
     map_jpeg: Optional[str] = None
     basemap: bool = True
+    map_recorte: bool = False
     profiles: list = []
     orography: Optional[dict] = None
     orography_profiles: list = []

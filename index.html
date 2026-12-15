@@ -1502,13 +1502,27 @@ function covShow(res) {
   cov.siteMarker = L.circleMarker([res.site.lat, res.site.lon],
     {radius: 6, color: '#fff', weight: 2, fillColor: '#a371f7', fillOpacity: 1})
     .bindTooltip(`Sitio de cálculo · terreno ${res.site.elev_msnm} m s.n.m. + antena ${res.site.h_gw_m} m`).addTo(map);
-  const reachKm = Math.max(1, ...res.tiers.map(t => t.alcance_max_km || 0));
-  const panel = document.getElementById('cov-panel');
-  const panelW = panel.classList.contains('open') ? panel.offsetWidth : 0;
-  map.fitBounds(L.latLng(res.site.lat, res.site.lon).toBounds(reachKm * 2200),
-    {paddingTopLeft: [20, 20], paddingBottomRight: [panelW + 20, 20]});
+  covFitCoverage(res);
   updateLegend(res.tiers);
   redrawAllCoverage();   // quita la cobertura estimada del gateway calculado
+}
+
+// Encuadra el mapa en la mancha de cobertura real (no en el alcance teórico máximo), igual que el mapa del reporte
+async function covFitCoverage(res) {
+  const site = L.latLng(res.site.lat, res.site.lon), b = site.toBounds(3000);
+  try {
+    const ext = covCoverageExtent(await covLoadImg('data:image/png;base64,' + res.image.png_base64, false), res.image.bounds);
+    if (ext.bounds) b.extend(ext.bounds);
+  } catch(e) {
+    b.extend(site.toBounds(Math.max(1, ...res.tiers.map(t => t.alcance_max_km || 0)) * 2000));
+  }
+  if (res.limite_cobertura) b.extend([res.limite_cobertura.lat, res.limite_cobertura.lon]);
+  const s = covSearchFor(res);
+  if (s) b.extend(L.latLng(s.centro.lat, s.centro.lon).toBounds(s.radio_busqueda_km * 2000));
+  if (cov.result !== res) return;   // ya se calculó otro sitio
+  const panel = document.getElementById('cov-panel');
+  const panelW = panel.classList.contains('open') ? panel.offsetWidth : 0;
+  map.fitBounds(b.pad(0.04), {paddingTopLeft: [20, 20], paddingBottomRight: [panelW + 20, 20]});
 }
 
 function covClear() {
@@ -1765,33 +1779,54 @@ function covLoadImg(src, cors, ms) {
   });
 }
 
-// Lienzo W×H con el mapa base de OpenStreetMap encuadrado en `bounds` (P: lat/lon → pixel; mpp: metros por pixel)
+// Lienzo W×H con el mapa base de OpenStreetMap encuadrado en `bounds` (P: lat/lon → pixel; mpp: metros por pixel).
+// Zoom intermedio: teselas del nivel entero inmediato inferior, ampliadas hasta 1.5× para llenar el recuadro.
 async function covCanvas(W, H, bounds, pad) {
-  let z = 18;
-  for (; z > 3; z--) {
-    const a1 = map.project(bounds.getNorthWest(), z), a2 = map.project(bounds.getSouthEast(), z);
-    if (a2.x - a1.x <= W - pad && a2.y - a1.y <= H - pad) break;
-  }
+  const a1 = map.project(bounds.getNorthWest(), 0), a2 = map.project(bounds.getSouthEast(), 0);
+  const zf = Math.log2(Math.min((W - pad) / Math.max(a2.x - a1.x, 1e-9), (H - pad) / Math.max(a2.y - a1.y, 1e-9)));
+  const z = Math.max(3, Math.min(18, Math.floor(zf)));
+  const k = Math.max(1, Math.min(1.5, Math.pow(2, zf - z))), T = 256 * k;
   const ctr = map.project(bounds.getCenter(), z);
-  const ox = Math.round(ctr.x - W / 2), oy = Math.round(ctr.y - H / 2);
+  const ox = Math.round(ctr.x * k - W / 2), oy = Math.round(ctr.y * k - H / 2);
   const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
   const g = cv.getContext('2d');
   g.fillStyle = '#eef0f2'; g.fillRect(0, 0, W, H);
+  g.imageSmoothingQuality = 'high';
   const n = 1 << z, jobs = [];
   let tiles = 0;
-  for (let tx = Math.floor(ox / 256); tx <= Math.floor((ox + W) / 256); tx++) {
-    for (let ty = Math.floor(oy / 256); ty <= Math.floor((oy + H) / 256); ty++) {
+  for (let tx = Math.floor(ox / T); tx <= Math.floor((ox + W) / T); tx++) {
+    for (let ty = Math.floor(oy / T); ty <= Math.floor((oy + H) / T); ty++) {
       if (ty < 0 || ty >= n) continue;
       const x = ((tx % n) + n) % n, s = 'abc'[Math.abs(x + ty) % 3];
+      const px = Math.floor(tx * T - ox), py = Math.floor(ty * T - oy);
+      // ampliadas: 1 px de traslape para que no queden rendijas entre teselas
+      const pw = k === 1 ? 256 : Math.floor((tx + 1) * T - ox) - px + 1, ph = k === 1 ? 256 : Math.floor((ty + 1) * T - oy) - py + 1;
       jobs.push(covLoadImg(`https://${s}.tile.openstreetmap.org/${z}/${x}/${ty}.png`, true, 12000)
-        .then(im => { g.drawImage(im, tx * 256 - ox, ty * 256 - oy); tiles++; }, () => {}));
+        .then(im => { g.drawImage(im, px, py, pw, ph); tiles++; }, () => {}));
     }
   }
   await Promise.all(jobs);
   const lat = bounds.getCenter().lat;
   return {cv, g, W, H, z, get tiles() { return tiles; },
-          P: ll => { const q = map.project(ll, z); return [q.x - ox, q.y - oy]; },
-          mpp: 40075016.686 * Math.cos(lat * Math.PI / 180) / (256 * Math.pow(2, z))};
+          P: ll => { const q = map.project(ll, z); return [q.x * k - ox, q.y * k - oy]; },
+          mpp: 40075016.686 * Math.cos(lat * Math.PI / 180) / (256 * Math.pow(2, z) * k)};
+}
+
+// Recuadro de la mancha de cobertura: pixeles con color del PNG, sin las motas sueltas (percentiles 1 % a 99 %)
+function covCoverageExtent(img, ib) {
+  const w = img.naturalWidth, h = img.naturalHeight;
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  const g = cv.getContext('2d', {willReadFrequently: true});
+  g.drawImage(img, 0, 0);
+  const px = g.getImageData(0, 0, w, h).data;
+  const cols = new Uint32Array(w), rows = new Uint32Array(h);
+  let n = 0;
+  for (let j = 0, k = 3; j < h; j++) for (let i = 0; i < w; i++, k += 4) if (px[k]) { cols[i]++; rows[j]++; n++; }
+  if (!n) return {px, w, h, n, bounds: null};
+  const q = (hist, f) => { let acc = 0; for (let i = 0; i < hist.length; i++) { acc += hist[i]; if (acc > f * n) return i; } return hist.length - 1; };
+  const [[bs, bw], [bn, be]] = ib;
+  const lon = i => bw + i / w * (be - bw), lat = j => bn - j / h * (bn - bs);
+  return {px, w, h, n, bounds: L.latLngBounds([lat(q(rows, .99) + 1), lon(q(cols, .01))], [lat(q(rows, .01)), lon(q(cols, .99) + 1)])};
 }
 
 function covCanvasPin(g, x, y, label, color, r) {
@@ -1802,26 +1837,28 @@ function covCanvasPin(g, x, y, label, color, r) {
   g.fillText(label, x, y + 0.5); g.textAlign = 'left'; g.textBaseline = 'alphabetic';
 }
 
-function covCanvasLegend(c, head, rows) {   // rows: [[color | fn(g, cx, cy), texto]]
-  const g = c.g;
+function covLegendSize(g, head, rows) {
   g.font = 'bold 13px sans-serif';
   let lw = g.measureText(head).width;
   g.font = '13px sans-serif';
   rows.forEach(r => { lw = Math.max(lw, 22 + g.measureText(r[1]).width); });
-  lw += 22;
-  const lh = 36 + rows.length * 21;
+  return [lw + 22, 36 + rows.length * 21];
+}
+
+function covCanvasLegend(c, head, rows, right) {   // rows: [[color | fn(g, cx, cy), texto]]; right: esquina superior derecha
+  const g = c.g, [lw, lh] = covLegendSize(g, head, rows), x0 = right ? c.W - 13 - lw : 12;
   g.fillStyle = 'rgba(255,255,255,.93)'; g.strokeStyle = '#8c959f'; g.lineWidth = 1;
-  g.fillRect(12, 12, lw, lh); g.strokeRect(12.5, 12.5, lw, lh);
-  g.fillStyle = '#111'; g.font = 'bold 13px sans-serif'; g.fillText(head, 22, 32);
+  g.fillRect(x0, 12, lw, lh); g.strokeRect(x0 + .5, 12.5, lw, lh);
+  g.fillStyle = '#111'; g.font = 'bold 13px sans-serif'; g.fillText(head, x0 + 10, 32);
   rows.forEach(([mark, t], i) => {
     const y = 42 + i * 21;
-    if (typeof mark === 'function') mark(g, 29, y + 7);
-    else { g.fillStyle = mark; g.fillRect(22, y, 14, 14); }
-    g.fillStyle = '#111'; g.font = '13px sans-serif'; g.fillText(t, 44, y + 12);
+    if (typeof mark === 'function') mark(g, x0 + 17, y + 7);
+    else { g.fillStyle = mark; g.fillRect(x0 + 10, y, 14, 14); }
+    g.fillStyle = '#111'; g.font = '13px sans-serif'; g.fillText(t, x0 + 32, y + 12);
   });
 }
 
-function covCanvasDecor(c, attrExtra) {   // escala gráfica, norte y atribución
+function covCanvasDecor(c, attrExtra, northLeft) {   // escala gráfica, norte (del lado contrario a la leyenda) y atribución
   const {g, W, H, mpp} = c;
   const raw = mpp * 170, pw = Math.pow(10, Math.floor(Math.log10(raw)));
   const meters = [1, 2, 5].map(k => k * pw).filter(v => v <= raw).pop() || pw;
@@ -1831,9 +1868,10 @@ function covCanvasDecor(c, attrExtra) {   // escala gráfica, norte y atribució
   g.fillStyle = '#111'; g.fillRect(20, H - 25, spx, 4);
   g.fillRect(20, H - 31, 2, 10); g.fillRect(20 + spx - 2, H - 31, 2, 10);
   g.fillText(slabel, 28 + spx, H - 19);
-  g.fillStyle = 'rgba(255,255,255,.9)'; g.fillRect(W - 46, 12, 34, 42);
-  g.fillStyle = '#111'; g.beginPath(); g.moveTo(W - 29, 18); g.lineTo(W - 37, 36); g.lineTo(W - 21, 36); g.closePath(); g.fill();
-  g.font = 'bold 12px sans-serif'; g.textAlign = 'center'; g.fillText('N', W - 29, 50); g.textAlign = 'left';
+  const nx = northLeft ? 12 : W - 46;
+  g.fillStyle = 'rgba(255,255,255,.9)'; g.fillRect(nx, 12, 34, 42);
+  g.fillStyle = '#111'; g.beginPath(); g.moveTo(nx + 17, 18); g.lineTo(nx + 9, 36); g.lineTo(nx + 25, 36); g.closePath(); g.fill();
+  g.font = 'bold 12px sans-serif'; g.textAlign = 'center'; g.fillText('N', nx + 17, 50); g.textAlign = 'left';
   const attr = (c.tiles ? '© OpenStreetMap contributors' : 'Mapa base no disponible') + (attrExtra ? ' · ' + attrExtra : '');
   g.font = '11px sans-serif';
   const aw = g.measureText(attr).width + 12;
@@ -1841,25 +1879,29 @@ function covCanvasDecor(c, attrExtra) {   // escala gráfica, norte y atribució
   g.fillStyle = '#333'; g.fillText(attr, W - aw + 2, H - 9);
 }
 
-// Mapa principal del reporte: cobertura, perfiles del terreno, enlaces, sitio y búsqueda
+// Mapa principal del reporte: cobertura, perfiles del terreno, enlaces, sitio y búsqueda.
+// Se encuadra en la mancha de cobertura real (no en el alcance teórico máximo) para que se vea grande.
 async function covSnapshot(res, links, search, oro) {
   const W = 1100, H = 760;
   const site = L.latLng(res.site.lat, res.site.lon);
-  const reachKm = Math.max(1, ...res.tiers.map(t => t.alcance_max_km || 0));
-  let b = site.toBounds(reachKm * 2200);
-  links.forEach(a => { b = b.extend([a.dispositivo.lat, a.dispositivo.lon]); });
-  if (search) b = b.extend(L.latLng(search.centro.lat, search.centro.lon).toBounds(search.radio_busqueda_km * 2200));
-  if (oro) oro.items.forEach(a => { b = b.extend([a.dispositivo.lat, a.dispositivo.lon]); });
-  const c = await covCanvas(W, H, b, 60), g = c.g, P = c.P;
-
-  // cobertura calculada
   const ov = await covLoadImg('data:image/png;base64,' + res.image.png_base64, false);
+  const ext = covCoverageExtent(ov, res.image.bounds);
+  const b = site.toBounds(3000);   // al menos 1.5 km alrededor del sitio
+  if (ext.bounds) b.extend(ext.bounds);
+  links.forEach(a => b.extend([a.dispositivo.lat, a.dispositivo.lon]));
+  if (search) b.extend(L.latLng(search.centro.lat, search.centro.lon).toBounds(search.radio_busqueda_km * 2000));
+  if (oro) oro.items.forEach(a => b.extend([a.dispositivo.lat, a.dispositivo.lon]));
+  const c = await covCanvas(W, H, b.pad(0.05), 30), g = c.g, P = c.P;
+  g.fillStyle = 'rgba(255,255,255,.15)'; g.fillRect(0, 0, W, H);   // mapa base un poco más tenue: resalta la mancha
+
+  // cobertura calculada, con la misma intensidad que en el mapa del panel
   const [[bs, bw], [bn, be]] = res.image.bounds;
   const [x1, y1] = P([bn, bw]), [x2, y2] = P([bs, be]);
-  g.save(); g.globalAlpha = 0.62; g.imageSmoothingEnabled = false;
+  g.save(); g.globalAlpha = Math.max(0.8, covOverlayOpacity()); g.imageSmoothingEnabled = false;
   g.drawImage(ov, x1, y1, x2 - x1, y2 - y1);
   g.restore();
   const [sx, sy] = P(site);
+  const marks = [[sx, sy]];   // marcadores que la leyenda no debe tapar
 
   // perfiles del terreno (líneas punteadas del sitio a cada destino)
   if (oro) oro.items.forEach(a => {
@@ -1880,6 +1922,7 @@ async function covSnapshot(res, links, search, oro) {
     g.beginPath(); g.arc(dx, dy, 7, 0, 2 * Math.PI); g.fill(); g.stroke();
     g.font = 'bold 14px sans-serif'; g.lineWidth = 3; g.strokeStyle = '#fff';
     g.strokeText(String(i + 1), dx + 9, dy - 7); g.fillStyle = '#111'; g.fillText(String(i + 1), dx + 9, dy - 7);
+    marks.push([dx, dy]);
   });
 
   // sitio calculado
@@ -1896,6 +1939,7 @@ async function covSnapshot(res, links, search, oro) {
       const [px, py] = P([pn.x.lat, pn.x.lon]);
       if (Math.hypot(px - sx, py - sy) < 12) onSite = true;
       covCanvasPin(g, px, py, pn.label, pn.color, 11);
+      marks.push([px, py]);
     });
     if (onSite) {   // el sitio calculado coincide con un candidato: anillo morado alrededor
       g.strokeStyle = '#a371f7'; g.lineWidth = 4;
@@ -1907,18 +1951,41 @@ async function covSnapshot(res, links, search, oro) {
   if (oro) oro.items.filter(a => !['propuesto', 'indicado'].includes(a.tipo)).forEach(a => {
     const [ex, ey] = P([a.dispositivo.lat, a.dispositivo.lon]);
     covCanvasPin(g, ex, ey, a.clave, covProfilePinColor(a), 11);
+    marks.push([ex, ey]);
   });
 
   // leyenda
+  const head = 'Cobertura LoRaWAN (subida)';
   const rows = res.tiers.map(t => [t.color, `${t.name} · ${t.sf_label}${t.dr ? ' (' + t.dr + ')' : ''}`]);
   if (search) rows.push([(g, x, y) => covCanvasPin(g, x, y, '1', '#1a7f37', 8), 'Sitios propuestos (O = punto indicado)']);
-  const lim = oro && oro.items.find(a => a.tipo === 'limite');
-  if (lim) rows.push([(g, x, y) => covCanvasPin(g, x, y, 'L', covProfilePinColor(lim), 8), 'Límite de la cobertura']);
+  const lim = oro && oro.items.find(a => a.tipo === 'limite' || a.tipo === 'elegido');
+  if (lim) rows.push([(g, x, y) => covCanvasPin(g, x, y, 'L', covProfilePinColor(lim), 8),
+                      lim.tipo === 'limite' ? 'Límite de la cobertura' : 'Punto elegido (L)']);
   if (oro) rows.push([(g, x, y) => { g.strokeStyle = '#555'; g.lineWidth = 2.5; g.setLineDash([5, 4]);
     g.beginPath(); g.moveTo(x - 8, y); g.lineTo(x + 8, y); g.stroke(); g.setLineDash([]); }, 'Perfil del terreno']);
-  covCanvasLegend(c, 'Cobertura LoRaWAN (subida)', rows);
-  covCanvasDecor(c, 'Terreno: Copernicus DEM GLO-30');
-  return {url: c.cv.toDataURL('image/jpeg', 0.9), basemap: c.tiles > 0};
+
+  // la leyenda va en la esquina superior que tape menos mancha y ningún marcador; el norte, en la otra.
+  // De paso se cuentan los pixeles con cobertura que quedaron fuera del recuadro (zonas aisladas lejanas).
+  const [lw, lh] = covLegendSize(g, head, rows);
+  const R = [[12, 12, 12 + lw, 12 + lh], [W - 13 - lw, 12, W - 13, 12 + lh]], hit = [0, 0];
+  const kx = (x2 - x1) / ext.w, ky = (y2 - y1) / ext.h;
+  let fuera = 0;
+  for (let j = 0, k = 3; j < ext.h; j++) {
+    const y = y1 + (j + .5) * ky, rowOut = y < 0 || y > H;
+    for (let i = 0; i < ext.w; i++, k += 4) {
+      if (!ext.px[k]) continue;
+      const x = x1 + (i + .5) * kx;
+      if (rowOut || x < 0 || x > W) { fuera++; continue; }
+      for (let m = 0; m < 2; m++) if (x >= R[m][0] && x <= R[m][2] && y >= R[m][1] && y <= R[m][3]) hit[m]++;
+    }
+  }
+  marks.forEach(([mx, my]) => R.forEach((r, m) => {
+    if (mx > r[0] - 14 && mx < r[2] + 14 && my > r[1] - 14 && my < r[3] + 14) hit[m] += 1e7;
+  }));
+  const right = hit[1] < hit[0];
+  covCanvasLegend(c, head, rows, right);
+  covCanvasDecor(c, 'Terreno: Copernicus DEM GLO-30', right);
+  return {url: c.cv.toDataURL('image/jpeg', 0.9), basemap: c.tiles > 0, recorte: ext.n > 0 && fuera / ext.n > 0.002};
 }
 
 // Mapa de la zona de búsqueda: candidatos evaluados coloreados por área y sitios propuestos
@@ -2242,7 +2309,7 @@ async function covReportFile(fmt) {
     links: cov.links.map(a => Object.assign({}, a, {perfil: undefined})),
     search,
     gateway: gw ? {name: gw.name || '', id: gw.gateway_id || cov.gwId, site_name: info.site_name || '', address: info.address || ''} : null,
-    map_jpeg: snap.url.split(',')[1], basemap: snap.basemap, profiles,
+    map_jpeg: snap.url.split(',')[1], basemap: snap.basemap, map_recorte: !!snap.recorte, profiles,
     orography: oro ? Object.assign({}, oro.data, {items: oro.data.items.map(a => Object.assign({}, a, {perfil: undefined}))}) : null,
     orography_profiles: oroProfiles,
     search_map_jpeg: ssnap ? ssnap.url.split(',')[1] : null,

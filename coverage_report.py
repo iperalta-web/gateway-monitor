@@ -351,6 +351,9 @@ def _content(pl: dict, labels: dict) -> tuple[dict, Blocks]:
                                                             "; L: punto elegido" if oro_pick else "")
               if oro_items else "")
            + ("; marcadores O, 1, 2, 3: punto indicado y sitios propuestos" if search else "") + ".")
+    if pl.get("map_recorte"):
+        cap += (" El mapa se encuadra en la mancha principal: algunas zonas aisladas y lejanas quedan fuera del recuadro "
+                "(ver «Alcance máx.» en la tabla).")
     if not pl.get("basemap", True):
         cap += " No se pudo cargar el mapa base: solo se ve la cobertura."
     if img:
