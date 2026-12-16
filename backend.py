@@ -41,6 +41,20 @@ except Exception as _e:
     coverage_report = None
     REPORT_IMPORT_ERROR = str(_e)
 
+try:  # cobertura Sigfox (método del skill radio-planning) sobre el mismo motor de terreno
+    import sigfox_coverage
+    SIGFOX_IMPORT_ERROR = None
+except Exception as _e:
+    sigfox_coverage = None
+    SIGFOX_IMPORT_ERROR = str(_e)
+
+try:  # reporte ejecutivo Sigfox (usa los mismos renderizadores de Word / PDF)
+    import sigfox_report
+    SIGFOX_REPORT_ERROR = None
+except Exception as _e:
+    sigfox_report = None
+    SIGFOX_REPORT_ERROR = str(_e)
+
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("gw-monitor")
 
@@ -983,10 +997,8 @@ class SearchBody(BaseModel):
 _search_jobs: dict = {}
 _search_jobs_lock = threading.Lock()
 
-@app.post("/coverage/search")
-def api_coverage_search(body: SearchBody, user=Depends(require_auth)):
-    lc = _coverage_module()
-    _coverage_call("la búsqueda", lc.validate_search, body.lat, body.lon, body.params, body.search_km)
+def _launch_search(user, what: str, fn) -> dict:
+    """Corre fn(progress) en segundo plano; el navegador consulta el avance con el id de la tarea."""
     job = {"id": secrets.token_urlsafe(9), "state": "running", "stage": "En cola…", "progress": 0.0,
            "result": None, "error": None, "t0": time.time()}
     with _search_jobs_lock:
@@ -999,18 +1011,25 @@ def api_coverage_search(body: SearchBody, user=Depends(require_auth)):
 
     def run():
         try:
-            job["result"] = lc.search_sites(body.lat, body.lon, body.params, body.search_km, body.must_cover, progress)
+            job["result"] = fn(progress)
             job["state"] = "done"
-            log.info(f"Búsqueda de sitio por {user['username']}: {job['result'].get('segundos')} s, "
+            log.info(f"{what} por {user['username']}: {job['result'].get('segundos')} s, "
                      f"caché={job['result'].get('cache')}")
-        except lc.CoverageError as e:
+        except getattr(lora_coverage, "CoverageError", ValueError) as e:
             job["error"], job["state"] = str(e), "error"
         except Exception as e:
-            log.exception("Falló la búsqueda de sitio")
+            log.exception(f"Falló: {what}")
             job["error"], job["state"] = f"No se pudo completar la búsqueda: {e}", "error"
 
     threading.Thread(target=run, daemon=True, name="coverage-search").start()
     return {"job": job["id"]}
+
+@app.post("/coverage/search")
+def api_coverage_search(body: SearchBody, user=Depends(require_auth)):
+    lc = _coverage_module()
+    _coverage_call("la búsqueda", lc.validate_search, body.lat, body.lon, body.params, body.search_km)
+    return _launch_search(user, "Búsqueda de sitio", lambda progress: lc.search_sites(
+        body.lat, body.lon, body.params, body.search_km, body.must_cover, progress))
 
 @app.get("/coverage/search/{job_id}")
 def api_coverage_search_status(job_id: str, user=Depends(require_auth)):
@@ -1037,6 +1056,8 @@ class ReportBody(BaseModel):
     orography: Optional[dict] = None
     orography_profiles: list = []
     search_map_jpeg: Optional[str] = None
+    tech: str = "lora"
+    caso: Optional[str] = None   # nombre del caso para las fichas del radio planning de Sigfox
 
 @app.post("/coverage/report")
 def api_coverage_report(body: ReportBody, user=Depends(require_auth)):
@@ -1056,6 +1077,76 @@ def api_coverage_report(body: ReportBody, user=Depends(require_auth)):
         raise HTTPException(500, f"No se pudo generar el reporte: {e}")
     log.info(f"Reporte de cobertura {fmt} generado por {user['username']}: {len(data) // 1024} KB")
     return Response(content=data, media_type=coverage_report.FORMATS[fmt], headers={
+        "Content-Disposition": f"attachment; filename=\"{filename}\"; filename*=UTF-8''{quote(filename)}",
+        "Cache-Control": "no-store"})
+
+# ─── Cobertura Sigfox (método del skill radio-planning) ───────────────────────
+# Mismo terreno y mismas rutas que la de LoRa: cobertura, enlace, perfiles, búsqueda de sitios con casas y reporte.
+
+def _sigfox_module():
+    if sigfox_coverage is None:
+        raise HTTPException(503, f"El módulo Sigfox no está disponible en el servidor: {SIGFOX_IMPORT_ERROR}")
+    return sigfox_coverage
+
+@app.get("/sigfox/options")
+def api_sigfox_options(user=Depends(require_auth)):
+    return _sigfox_module().options()
+
+@app.post("/sigfox/calc")
+def api_sigfox_calc(body: CoverageBody, user=Depends(require_auth)):
+    sc = _sigfox_module()
+    res = _coverage_call("la cobertura Sigfox", sc.compute_coverage, body.lat, body.lon, body.params)
+    log.info(f"Cobertura Sigfox calculada por {user['username']}: {res.get('segundos')} s, caché={res.get('cache')}")
+    return res
+
+@app.post("/sigfox/link")
+def api_sigfox_link(body: LinkBody, user=Depends(require_auth)):
+    sc = _sigfox_module()
+    return _coverage_call("el enlace", sc.analyze_link, body.gw_lat, body.gw_lon, body.dev_lat, body.dev_lon,
+                          body.params)
+
+@app.post("/sigfox/orography")
+def api_sigfox_orography(body: OrographyBody, user=Depends(require_auth)):
+    sc = _sigfox_module()
+    return _coverage_call("los perfiles del terreno", sc.orography, body.lat, body.lon, body.params, body.dist_km,
+                          body.targets)
+
+class SigfoxSearchBody(BaseModel):
+    lat: float
+    lon: float
+    params: dict = {}
+    search_km: float = 8.0
+    modo: str = "cobertura"   # cobertura | objetivos | zona (como el skill)
+
+@app.post("/sigfox/search")
+def api_sigfox_search(body: SigfoxSearchBody, user=Depends(require_auth)):
+    sc = _sigfox_module()
+    _coverage_call("la búsqueda", sc.validate_search, body.lat, body.lon, body.params, body.search_km, body.modo)
+    return _launch_search(user, "Búsqueda de sitio Sigfox", lambda progress: sc.search_sites(
+        body.lat, body.lon, body.params, body.search_km, body.modo, progress))
+
+@app.get("/sigfox/search/{job_id}")
+def api_sigfox_search_status(job_id: str, user=Depends(require_auth)):
+    return api_coverage_search_status(job_id, user)
+
+@app.post("/sigfox/report")
+def api_sigfox_report(body: ReportBody, user=Depends(require_auth)):
+    if sigfox_report is None:
+        raise HTTPException(503, f"El reporte Sigfox no está disponible en el servidor: {SIGFOX_REPORT_ERROR}")
+    fmt = (body.format or "").lower()
+    if fmt not in sigfox_report.FORMATS:
+        raise HTTPException(400, "Formato de reporte inválido (docx o pdf)")
+    payload = body.model_dump() if hasattr(body, "model_dump") else body.dict()
+    labels = sigfox_coverage.options() if sigfox_coverage else {}
+    try:
+        data, filename = sigfox_report.build(payload, fmt, labels)
+    except sigfox_report.ReportError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        log.exception("Falló el reporte Sigfox")
+        raise HTTPException(500, f"No se pudo generar el reporte: {e}")
+    log.info(f"Reporte Sigfox {fmt} generado por {user['username']}: {len(data) // 1024} KB")
+    return Response(content=data, media_type=sigfox_report.FORMATS[fmt], headers={
         "Content-Disposition": f"attachment; filename=\"{filename}\"; filename*=UTF-8''{quote(filename)}",
         "Cache-Control": "no-store"})
 

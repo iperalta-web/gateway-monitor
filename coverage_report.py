@@ -922,7 +922,7 @@ def _render_docx(meta: dict, blocks: Blocks) -> bytes:
 
     cp = doc.core_properties
     cp.title, cp.subject, cp.author = meta["title"], meta["subject"], "Gateway Monitor · IotNet"
-    cp.keywords = "LoRaWAN, cobertura, gateway"
+    cp.keywords = meta.get("keywords") or "LoRaWAN, cobertura, gateway"
     zoom = doc.settings.element.find(qn("w:zoom"))  # la plantilla de python-docx lo trae sin w:percent (obligatorio)
     if zoom is not None and zoom.get(qn("w:percent")) is None:
         zoom.set(qn("w:percent"), "100")
