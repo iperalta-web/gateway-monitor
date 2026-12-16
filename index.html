@@ -298,7 +298,7 @@ details.cov-details summary { cursor: pointer; font-size: .74rem; color: #8b949e
     <span id="last-poll"></span>
     <div class="header-right">
       <span id="user-name"></span>
-      <div style="display:flex;align-items:center;gap:5px;font-size:0.78rem;color:#8b949e">
+      <div id="km-ctrl" style="display:flex;align-items:center;gap:5px;font-size:0.78rem;color:#8b949e" title="Radio de la cobertura estimada">
         📡
         <input type="range" id="range-km" min="1" max="30" value="5"
           style="width:70px;accent-color:#58a6ff;cursor:pointer"
@@ -540,6 +540,9 @@ let hiddenGateways = new Set(JSON.parse(localStorage.getItem('gw_hidden') || '[]
 let knownAlerts = 0;
 let coverageRadius  = parseInt(localStorage.getItem('gw_coverage_km')      || '5') * 1000;
 let coverageOpacity = parseFloat(localStorage.getItem('gw_coverage_opacity') || '0.85');
+// Cobertura de los gateways calculada con terreno real (mismo modelo del módulo de cobertura)
+const gwCov = {items: {}, queue: [], running: false, params: null, unavailable: false, tiers: null,
+               layers: [], sig: '', scheduled: false};
 
 // ── Coverage polygon generator ───────────────────────────────────────────────
 // Seeded pseudo-random (so same gateway always gets same shape)
@@ -645,6 +648,7 @@ legend.onAdd = function() {
       <div><span style="display:inline-block;width:14px;height:14px;background:#2255ff;border-radius:3px;margin-right:7px;vertical-align:middle"></span>Buena</div>
       <div><span style="display:inline-block;width:14px;height:14px;background:#8833dd;border-radius:3px;margin-right:7px;vertical-align:middle"></span>Regular</div>
       <div><span style="display:inline-block;width:14px;height:14px;background:#ee3311;border-radius:3px;margin-right:7px;vertical-align:middle"></span>Límite</div>
+      <div id="legend-status" style="font-size:.64rem;color:#d29922;line-height:1.35;margin-top:3px;display:none"></div>
     </div>`;
   L.DomEvent.disableClickPropagation(div);
   return div;
@@ -797,6 +801,12 @@ function renderGateways(gws) {
 function buildPopup(gw, lat, lng) {
   const color   = gw.state==='ONLINE'?'#56d364':gw.state==='OFFLINE'?'#f85149':'#6e7681';
   const kmLabel = (coverageRadius/1000).toFixed(0);
+  const gc      = gwCov.items[gw.gateway_id];
+  const covLine = gc && gc.state === 'ok'
+    ? `📡 Cobertura con terreno: ${gc.area} km² · alcance típico ${gc.reach} km (${esc(gc.sf || '')})`
+      + (gw.state === 'OFFLINE' ? ' · <span style="color:#f85149">sin servicio mientras esté fuera de línea</span>' : '')
+    : gc && gc.state === 'pending' ? '📡 Calculando cobertura con terreno…'
+    : `📡 Cobertura aprox. ~${kmLabel} km (estimada)`;
   const site    = gw.site || {};
   const isAdmin = currentUser && currentUser.role === 'admin';
   let siteHtml = '';
@@ -818,7 +828,7 @@ function buildPopup(gw, lat, lng) {
     <div style="font-family:monospace;font-size:.73em;color:#8b949e">${esc(gw.gateway_id)}</div>
     <div style="color:${color};margin-top:5px;font-weight:600">● ${gw.state==='ONLINE'?'En línea':gw.state==='OFFLINE'?'Offline':'Sin datos'}</div>
     <div style="font-size:.75em;color:#8b949e;margin-top:3px">📍 ${lat.toFixed(5)}, ${lng.toFixed(5)}</div>
-    <div style="font-size:.75em;color:#8b949e;margin-top:2px">📡 Cobertura aprox. ~${kmLabel} km</div>
+    <div style="font-size:.75em;color:#8b949e;margin-top:2px">${covLine}</div>
     ${gw.last_seen_at?`<div style="font-size:.73em;color:#6e7681;margin-top:3px">Visto: ${new Date(gw.last_seen_at).toLocaleString('es-MX')}</div>`:''}
     ${siteHtml}${editBtn}${covBtn}${dragTip}`;
 }
@@ -862,19 +872,9 @@ function updateMarker(gw) {
     markers[gw.gateway_id] = m;
   }
 
-  // Coverage zones — remove old layers then rebuild
-  if (coveragePolygons[gw.gateway_id]) {
-    coveragePolygons[gw.gateway_id].forEach(l => l.remove());
-    delete coveragePolygons[gw.gateway_id];
-  }
-  // (si este gateway ya tiene cobertura calculada con terreno, no se dibuja la estimada)
-  if (!isHidden && !covIsShowing(gw.gateway_id)) {
-    const layers = buildCoverageZones(gw, coverageRadius);
-    if (layers.length) {
-      layers.forEach(l => l.addTo(map));
-      coveragePolygons[gw.gateway_id] = layers;
-    }
-  }
+  // Cobertura: la calculada con terreno (como en el módulo); la estimación solo si no se pudo calcular.
+  // Si el módulo de cobertura está mostrando este gateway, no se dibuja aquí.
+  gwCovDraw(gw, isHidden);
 }
 
 function focusGw(gw, el) {
@@ -1207,24 +1207,9 @@ function toggleGateway(gwId, show) {
   if (cov.gwId === gwId) {
     [cov.overlay, cov.siteMarker].forEach(l => { if (l) { if (show) l.addTo(map); else l.remove(); } });
   }
-  // Show/hide coverage
-  if (show && covIsShowing(gwId)) {
-    // ya se muestra la cobertura calculada; no se dibuja la estimada
-  } else if (show) {
-    // Rebuild coverage if needed
-    if (!coveragePolygons[gwId]) {
-      const gws = document.getElementById('gw-list').__gws || [];
-      const gw = gws.find(g => g.gateway_id === gwId);
-      if (gw) {
-        const layers = buildCoverageZones(gw, coverageRadius);
-        if (layers.length) { layers.forEach(l => l.addTo(map)); coveragePolygons[gwId] = layers; }
-      }
-    } else {
-      coveragePolygons[gwId].forEach(l => l.addTo(map));
-    }
-  } else {
-    if (coveragePolygons[gwId]) { coveragePolygons[gwId].forEach(l => l.remove()); }
-  }
+  // Cobertura del dashboard (con terreno, o la estimación si no se pudo calcular)
+  const gw = (document.getElementById('gw-list').__gws || []).find(g => g.gateway_id === gwId);
+  if (gw) gwCovDraw(gw, !show);
   // Sync eye icon
   const eyeEl = document.querySelector(`.gw-eye[onclick*="${gwId}"] .eye-icon`);
   if (eyeEl) eyeEl.textContent = show ? '👁' : '🚫';
@@ -1353,6 +1338,199 @@ document.querySelectorAll('.modal-overlay').forEach(m=>{
 document.addEventListener('keydown', e=>{
   if (e.key==='Enter' && document.getElementById('login-page').style.display!=='none') doLogin();
 });
+
+// ── Cobertura del dashboard con terreno real ──────────────────────────────────
+// Cada gateway con coordenadas se calcula con el mismo modelo del módulo de cobertura (valores del datasheet),
+// uno a la vez y con caché en el servidor. Las coberturas que se tocan se unen en una sola imagen donde cada
+// pixel muestra la mejor zona de cualquier gateway; la de los gateways fuera de línea va tenue y por debajo.
+function gwCovKey(gw) {
+  const lat = parseFloat(gw.latitude) || 0, lon = parseFloat(gw.longitude) || 0;
+  return (lat || lon) ? lat.toFixed(6) + ',' + lon.toFixed(6) : null;
+}
+
+function gwCovDraw(gw, isHidden) {
+  const id = gw.gateway_id, key = gwCovKey(gw);
+  if (coveragePolygons[id]) { coveragePolygons[id].forEach(l => l.remove()); delete coveragePolygons[id]; }
+  let it = gwCov.items[id];
+  if (it && it.key !== key) { delete gwCov.items[id]; it = null; }   // se movió el gateway: se recalcula
+  if (it && it.state === 'error' && Date.now() - it.t > 120000) { delete gwCov.items[id]; it = null; }   // reintento
+  gwCovSchedule();
+  if (!key || isHidden || covIsShowing(id)) return;
+  if (gwCov.unavailable || (it && it.state === 'error')) {   // sin cálculo con terreno: la estimación de antes
+    const layers = buildCoverageZones(gw, coverageRadius);
+    layers.forEach(l => l.addTo(map));
+    coveragePolygons[id] = layers;
+    return;
+  }
+  if (!it) {
+    gwCov.items[id] = {key, state: 'pending'};
+    gwCov.queue.push(id);
+    gwCovRun();
+  }
+}
+
+async function gwCovRun() {
+  if (gwCov.running) return;
+  gwCov.running = true;
+  try {
+    if (!gwCov.params && !gwCov.unavailable) {
+      try {
+        const d = await covLoadOptions();
+        if (d.disponible) gwCov.params = Object.assign({}, d.defaults);
+        else gwCov.unavailable = true;
+      } catch(e) { gwCov.unavailable = true; }
+      // con terreno real el radio fijo ya no aplica: el control de km solo queda para la estimación
+      document.getElementById('km-ctrl').style.display = gwCov.unavailable ? '' : 'none';
+      if (gwCov.unavailable) { gwCov.queue = []; gwCov.items = {}; redrawAllCoverage(); return; }
+    }
+    while (gwCov.queue.length) {
+      const k = gwCov.queue.findIndex(id => (window._gwMap[id] || {}).state === 'ONLINE');   // primero los en línea
+      const id = gwCov.queue.splice(k >= 0 ? k : 0, 1)[0], it = gwCov.items[id];
+      if (!it || it.state !== 'pending') continue;
+      gwCovStatus();
+      const [lat, lon] = it.key.split(',').map(Number);
+      try {
+        const res = await covPost('/coverage/calc', {lat, lon, params: gwCov.params});
+        if (gwCov.items[id] !== it) continue;   // se movió o se quitó mientras tanto
+        const last = res.tiers[res.tiers.length - 1] || {};
+        Object.assign(it, {state: 'ok', png: res.image.png_base64, bounds: res.image.bounds,
+                           area: res.stats.area_cubierta_km2, reach: last.alcance_tipico_km, sf: last.sf_label});
+        if (!gwCov.tiers) { gwCov.tiers = res.tiers; if (!cov.result) updateLegend(null); }
+      } catch(e) {
+        if (gwCov.items[id] !== it) continue;
+        Object.assign(it, {state: 'error', err: e.message, t: Date.now()});
+      }
+      const gw = window._gwMap[id];
+      if (gw) updateMarker(gw);
+    }
+  } finally {
+    gwCov.running = false;
+    gwCovStatus();
+  }
+}
+
+function gwCovSchedule() {
+  if (gwCov.scheduled) return;
+  gwCov.scheduled = true;
+  setTimeout(() => { gwCov.scheduled = false; gwCovRefresh(); }, 30);
+}
+
+// Arma (solo si cambió algo) la imagen de cobertura con los gateways visibles ya calculados
+async function gwCovRefresh() {
+  const vis = (document.getElementById('gw-list').__gws || []).filter(gw => {
+    const it = gwCov.items[gw.gateway_id];
+    return it && it.state === 'ok' && it.key === gwCovKey(gw) && !hiddenGateways.has(gw.gateway_id) && !covIsShowing(gw.gateway_id);
+  }).map(gw => ({it: gwCov.items[gw.gateway_id], off: gw.state === 'OFFLINE'}));
+  const sig = JSON.stringify(vis.map(v => [v.it.key, v.off]));
+  if (sig === gwCov.sig) { gwCov.layers.forEach(l => l.setOpacity(covOverlayOpacity())); gwCovStatus(); return; }
+  gwCov.sig = sig;
+  let layers = [];
+  try { layers = await gwCovBuild(vis); }
+  catch(e) { console.error('Cobertura del dashboard:', e); gwCov.sig = ''; }
+  if (gwCov.sig !== sig && gwCov.sig !== '') return;   // cambió mientras se armaba
+  gwCov.layers.forEach(l => l.remove());
+  gwCov.layers = layers;
+  layers.forEach(l => l.addTo(map).bringToBack());
+  gwCovStatus();
+}
+
+async function gwCovBuild(vis) {
+  for (const v of vis) {   // cada PNG se decodifica una sola vez
+    if (v.it.px) continue;
+    const im = await covLoadImg('data:image/png;base64,' + v.it.png, false);
+    const cv = document.createElement('canvas'); cv.width = im.naturalWidth; cv.height = im.naturalHeight;
+    const g = cv.getContext('2d', {willReadFrequently: true});
+    g.drawImage(im, 0, 0);
+    Object.assign(v.it, {px: g.getImageData(0, 0, cv.width, cv.height).data, w: cv.width, h: cv.height});
+  }
+  // grupos de coberturas que se tocan: una imagen por grupo
+  const groups = vis.map(v => ({b: L.latLngBounds(v.it.bounds), items: [v]}));
+  for (let merged = true; merged;) {
+    merged = false;
+    for (let a = 0; a < groups.length && !merged; a++) {
+      for (let b = a + 1; b < groups.length; b++) {
+        if (!groups[a].b.intersects(groups[b].b)) continue;
+        groups[a].items.push(...groups[b].items); groups[a].b.extend(groups[b].b); groups.splice(b, 1);
+        merged = true; break;
+      }
+    }
+  }
+  return groups.map(gwCovCompose);
+}
+
+// Zona (0 = Excelente … 3 = Límite) de un color de la imagen de cobertura
+function gwCovTierIndex() {
+  const cols = (gwCov.tiers || []).map(t => [1, 3, 5].map(p => parseInt(t.color.slice(p, p + 2), 16)));
+  const memo = new Map();
+  return (r, g, b) => {
+    const key = (r << 16) | (g << 8) | b;
+    let t = memo.get(key);
+    if (t === undefined) {
+      t = 15;
+      let best = 3 * 40 * 40;
+      cols.forEach(([cr, cg, cb], idx) => {
+        const d = (r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2;
+        if (d < best) { best = d; t = idx; }
+      });
+      memo.set(key, t);
+    }
+    return t;
+  };
+}
+
+function gwCovCompose(gr) {
+  const Wl = gr.b.getWest(), N = gr.b.getNorth();
+  let dx = Infinity, dy = Infinity;   // pixel: el más fino de las coberturas del grupo
+  gr.items.forEach(({it}) => {
+    const [[s, w], [n, e]] = it.bounds;
+    dx = Math.min(dx, (e - w) / it.w); dy = Math.min(dy, (n - s) / it.h);
+  });
+  const f = Math.max(1, (gr.b.getEast() - Wl) / dx / 3000, (N - gr.b.getSouth()) / dy / 3000);   // tope: 3000 px por lado
+  dx *= f; dy *= f;
+  const cw = Math.max(1, Math.ceil((gr.b.getEast() - Wl) / dx)), ch = Math.max(1, Math.ceil((N - gr.b.getSouth()) / dy));
+  const rank = new Uint8Array(cw * ch).fill(255), out = new Uint8ClampedArray(cw * ch * 4);
+  const tierOf = gwCovTierIndex();
+  gr.items.forEach(({it, off}) => {
+    const [[s, w], [n, e]] = it.bounds, px = it.px, iw = it.w, ih = it.h;
+    const ci0 = Math.max(0, Math.floor((w - Wl) / dx)), ci1 = Math.min(cw - 1, Math.ceil((e - Wl) / dx));
+    const cj0 = Math.max(0, Math.floor((N - n) / dy)), cj1 = Math.min(ch - 1, Math.ceil((N - s) / dy));
+    for (let cj = cj0; cj <= cj1; cj++) {
+      const j = Math.floor((n - (N - (cj + .5) * dy)) / (n - s) * ih);
+      if (j < 0 || j >= ih) continue;
+      for (let ci = ci0; ci <= ci1; ci++) {
+        const i = Math.floor((Wl + (ci + .5) * dx - w) / (e - w) * iw);
+        if (i < 0 || i >= iw) continue;
+        const k = (j * iw + i) * 4;
+        if (!px[k + 3]) continue;
+        // gana la mejor zona; la de un gateway fuera de línea solo donde ningún gateway activo llega
+        const t = tierOf(px[k], px[k + 1], px[k + 2]) + (off ? 16 : 0), c = cj * cw + ci;
+        if (t >= rank[c]) continue;
+        rank[c] = t;
+        out[c * 4] = px[k]; out[c * 4 + 1] = px[k + 1]; out[c * 4 + 2] = px[k + 2]; out[c * 4 + 3] = off ? 102 : 255;
+      }
+    }
+  });
+  const cv = document.createElement('canvas'); cv.width = cw; cv.height = ch;
+  cv.getContext('2d').putImageData(new ImageData(out, cw, ch), 0, 0);
+  return L.imageOverlay(cv.toDataURL('image/png'), [[N - ch * dy, Wl], [N, Wl + cw * dx]],
+                        {opacity: covOverlayOpacity(), interactive: false, className: 'cov-overlay'});
+}
+
+function gwCovStatus() {
+  const el = document.getElementById('legend-status');
+  if (!el) return;
+  const its = Object.values(gwCov.items);
+  const pend = its.filter(i => i.state === 'pending').length, ok = its.filter(i => i.state === 'ok').length;
+  const err = its.filter(i => i.state === 'error').length;
+  const offOk = (document.getElementById('gw-list').__gws || []).filter(g => g.state === 'OFFLINE'
+    && !hiddenGateways.has(g.gateway_id) && (gwCov.items[g.gateway_id] || {}).state === 'ok').length;
+  const lines = [];
+  if (pend) lines.push(`⏳ Calculando con terreno: ${ok} de ${ok + pend + err} gateways…`);
+  if (err) lines.push(`⚠️ ${err} sin calcular: se ve la estimación`);
+  if (offOk) lines.push('Tenue: gateways fuera de línea');
+  el.innerHTML = lines.join('<br>');
+  el.style.display = lines.length ? '' : 'none';
+}
 
 // ── Cobertura LoRa con terreno real ───────────────────────────────────────────
 const COV_FIELDS  = ['h_gw','g_gw_dbi','l_cable_db','sens_sf12_dbm','freq_mhz','region',
@@ -1543,12 +1721,15 @@ function covClear() {
 function updateLegend(tiers) {
   const body = document.getElementById('legend-body');
   if (!body) return;
+  tiers = tiers || gwCov.tiers;
   const sw = c => `<span style="display:inline-block;width:14px;height:14px;background:${c};border-radius:3px;margin-right:7px;vertical-align:middle"></span>`;
   const rows = tiers
     ? tiers.map(t => `<div>${sw(t.color)}${esc(t.name)} <span style="color:#8b949e">· ${esc(t.sf_label)}${t.dr ? ' (' + esc(t.dr) + ')' : ''}</span></div>`)
     : [['#00cc44','Excelente'],['#2255ff','Buena'],['#8833dd','Regular'],['#ee3311','Límite']].map(([c, l]) => `<div>${sw(c)}${l}</div>`);
   body.innerHTML = rows.join('') + `<div style="font-size:.64rem;color:#6e7681;line-height:1.35;margin-top:3px">${
-    tiers ? 'Calculada con terreno real<br>(subida, con margen de reserva)' : 'Círculos: estimación visual'}</div>`;
+    tiers ? 'Calculada con terreno real<br>(subida, con margen de reserva)' : 'Círculos: estimación visual'}</div>`
+    + '<div id="legend-status" style="font-size:.64rem;color:#d29922;line-height:1.35;margin-top:3px;display:none"></div>';
+  gwCovStatus();
 }
 
 function covRender(res) {
