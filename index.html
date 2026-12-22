@@ -201,6 +201,23 @@ main { overflow: hidden; overflow: clip; position: relative; }  /* clip: los pan
 .dev-eui  { font-size: .68rem; color: #6e7681; font-family: monospace; }
 .dev-time { font-size: .67rem; color: #8b949e; margin-top: 1px; }
 .dev-app  { font-size: .65rem; color: #58a6ff; background: #0d1f3c; border: 1px solid #1f3a6e; border-radius: 8px; padding: 1px 5px; white-space: nowrap; }
+.dev-ch   { font-size: .66rem; color: #79c0ff; margin-top: 1px; }
+.dev-ch.otra-sb { color: #f0c040; }
+/* Canales de recepción del gateway */
+.ch-sum   { font-size: .78rem; color: #c9d1d9; margin-bottom: 6px; }
+.ch-sum b { color: #58a6ff; }
+.ch-table { width: 100%; border-collapse: collapse; font-size: .74rem; margin-bottom: 6px; }
+.ch-table th { color: #6e7681; font-weight: 600; text-align: left; padding: 2px 4px; border-bottom: 1px solid #30363d; font-size: .66rem; }
+.ch-table td { padding: 3px 4px; border-bottom: 1px solid #21262d; color: #c9d1d9; white-space: nowrap; }
+.ch-table .ch-n { color: #58a6ff; font-weight: 700; width: 34px; }
+.ch-table .ch-r { text-align: right; width: 46px; }
+.ch-table td.ch-p { color: #8b949e; }
+.ch-table .ch-barcell { width: 42%; }
+.ch-table tr.ch-zero td { color: #6e7681; }
+.ch-bar   { height: 7px; background: #58a6ff99; border-radius: 3px; }
+.ch-w     { font-size: .62rem; color: #d2a8ff; }
+.ch-note  { font-size: .68rem; color: #6e7681; margin: 4px 0 8px; line-height: 1.4; }
+.ch-warn  { font-size: .72rem; color: #f0c040; background: #2a2210; border: 1px solid #5a4a14; border-radius: 6px; padding: 5px 8px; margin: 4px 0 8px; line-height: 1.4; }
 
 /* ── Drag handle hint on marker ── */
 .gw-drag-hint {
@@ -1022,6 +1039,7 @@ function renderStats(gw, metrics, devData) {
         <div class="dev-name">${esc(d.name||d.dev_eui)}</div>
         <div class="dev-eui">${esc(d.dev_eui)}</div>
         <div class="dev-time">Visto: ${ts}</div>
+        ${d.active_7d ? `<div class="dev-ch" data-eui="${esc(d.dev_eui)}"></div>` : ''}
       </div>
       <span class="dev-app" title="${esc(d.application_name)}">${esc((d.application_name||'').substring(0,10))}</span>
     </div>`;
@@ -1082,6 +1100,8 @@ function renderStats(gw, metrics, devData) {
     <div class="sp-section-title">📨 Mensajes recibidos (últimos 7 días)</div>
     <div class="bar-chart">${barsHtml}</div>
 
+    ${chSectionHtml(metrics.canales)}
+
     ${drHtml}
 
     <div class="sp-section-title">
@@ -1097,6 +1117,66 @@ function renderStats(gw, metrics, devData) {
     </div>
     ${devHtml}
   `;
+  loadDeviceChannels(gw, metrics.canales);
+}
+
+// ── Canales de recepción ─────────────────────────────────────────────────────
+// Del gateway: lo que oyó por frecuencia en 7 días (ChirpStack), traducido a canal y sub-banda.
+function chSectionHtml(ch) {
+  if (!ch) return '';   // sin métricas (error de ChirpStack): no se muestra la sección
+  const title = '<div class="sp-section-title">📻 Canales de recepción (7 días)</div>';
+  if (!ch.total) return title + '<div class="ch-note">Sin mensajes recibidos en los últimos 7 días.</div>';
+  const fmt = n => Number(n).toLocaleString('es-MX');
+  const many = (ch.sub_bandas || []).length > 1;
+  const sums = (ch.sub_bandas || []).map(s => `<div class="ch-sum"><b>Sub-banda ${s.sub_banda}</b> (${esc(s.plan)})
+      · canales ${esc(s.canales)} · ${s.mhz_min.toFixed(1)}–${s.mhz_max.toFixed(1)} MHz${many ? ` · ${s.pct}%` : ''}</div>`).join('');
+  const max = Math.max(...ch.canales.map(r => r.rx), 1);
+  const rows = ch.canales.map(r => `<tr class="${r.rx ? '' : 'ch-zero'}">
+      <td class="ch-n">${r.canal}</td>
+      <td>${r.mhz.toFixed(1)}${r.ancho_khz === 500 ? ' <span class="ch-w">500 kHz</span>' : ''}</td>
+      <td class="ch-barcell"><div class="ch-bar" style="width:${r.rx ? Math.max(r.rx / max * 100, 2) : 0}%"></div></td>
+      <td class="ch-r">${fmt(r.rx)}</td>
+      <td class="ch-r ch-p">${r.pct}%</td>
+    </tr>`).join('');
+  const quiet = ch.callados || [];
+  const quietHtml = quiet.length
+    ? `<div class="ch-warn">⚠️ ${quiet.length === 1 ? 'El canal' : 'Los canales'} ${quiet.map(c => `${c.canal} (${c.mhz.toFixed(1)} MHz)`).join(', ')}
+        no ${quiet.length === 1 ? 'recibió' : 'recibieron'} nada mientras los demás sí: revisa que ${quiet.length === 1 ? 'esté habilitado' : 'estén habilitados'} en el gateway.</div>`
+    : '';
+  const out = (ch.fuera_de_plan || []).length
+    ? `<div class="ch-note">Fuera de los canales US915/AU915: ${ch.fuera_de_plan.map(x => `${x.mhz} MHz (${fmt(x.rx)})`).join(', ')}.</div>`
+    : '';
+  return title + sums + `<table class="ch-table">
+      <thead><tr><th>Canal</th><th>MHz</th><th></th><th class="ch-r">Msgs</th><th class="ch-r">%</th></tr></thead>
+      <tbody>${rows}</tbody></table>` + quietHtml + out +
+    `<div class="ch-note">Cuenta todo lo que oyó el gateway, también equipos de otro tenant o de otras redes. Cada dispositivo
+      cambia de canal en cada mensaje, así que con tráfico suficiente el reparto sale parejo.</div>`;
+}
+
+// De cada dispositivo activo de la lista: canales en que lo oyeron (cualquier gateway), en 7 días.
+async function loadDeviceChannels(gw, gwCh) {
+  const els = [...document.querySelectorAll('#sp-body .dev-ch[data-eui]')];
+  if (!els.length) return;
+  const mine = new Set(((gwCh && gwCh.sub_bandas) || []).map(s => `${s.plan}-${s.sub_banda}`));
+  try {
+    const r = await fetch(`${API}/devices/channels`, {method: 'POST', headers: authHeaders(),
+      body: JSON.stringify({dev_euis: els.map(el => el.dataset.eui), days: 7})});
+    if (!r.ok) return;
+    const data = (await r.json()).devices || {};
+    if (statsGw !== gw) return;   // ya se abrió otro gateway
+    for (const el of els) {
+      const v = data[el.dataset.eui];
+      if (!v || v.error || !v.rx) continue;
+      const sbs = v.sub_bandas || [];
+      const other = mine.size && sbs.some(s => !mine.has(`${s.plan}-${s.sub_banda}`));
+      el.textContent = `📻 Canales ${v.canales}` + (sbs.length ? ` · sub-banda ${sbs.map(s => s.sub_banda).join(', ')}` : '') +
+        ` · ${v.rx} msgs en 7 días`;
+      if (other) {
+        el.classList.add('otra-sb');
+        el.title = 'Usa una sub-banda en la que este gateway no recibe';
+      }
+    }
+  } catch (e) { /* sin canales por dispositivo: el resto del panel queda igual */ }
 }
 
 // ── Alerts ────────────────────────────────────────────────────────────────────

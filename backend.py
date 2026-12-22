@@ -6,12 +6,14 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import smtplib
 import struct
 import threading
 import time
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
@@ -225,9 +227,11 @@ def get_gateway_metrics(gateway_id: str, days: int = 7) -> dict:
     try:
         payload = _grpc_post("/api.GatewayService/GetMetrics", body, CHIRPSTACK_KEY)
     except Exception as e:
-        return {"error": str(e), "rx_per_day": [], "tx_per_day": [], "timestamps": []}
+        return {"error": str(e), "rx_per_day": [], "tx_per_day": [], "timestamps": [], "canales": None}
 
     resp = decode_proto(payload)
+    # RX por frecuencia (campo 4): en qué canales recibe el gateway
+    rx_per_freq = _metric_totals(_proto_raw(payload).get(4, [b""])[0])
 
     def _parse_metric(raw) -> dict:
         if not raw: return {"name": "", "datasets": {}, "timestamps": []}
@@ -281,7 +285,145 @@ def get_gateway_metrics(gateway_id: str, days: int = 7) -> dict:
         "rx_per_dr":  rx_per_dr.get("datasets", {}),
         "total_rx_7d": sum(_sum_datasets(rx)),
         "total_tx_7d": sum(_sum_datasets(tx)),
+        "rx_per_freq": rx_per_freq,
+        "canales":     channel_usage(rx_per_freq),
     }
+
+# ─── Canales LoRaWAN (US915 / AU915) ─────────────────────────────────────────
+
+def _proto_raw(data: bytes) -> dict:
+    """Campos protobuf {número: [valores]}; los de longitud quedan en bytes (sin adivinar si son texto)."""
+    out: dict = {}
+    pos = 0
+    while pos < len(data):
+        tag, pos = _vi_dec(data, pos)
+        field, wire = tag >> 3, tag & 0x7
+        if wire == 2:
+            n, pos = _vi_dec(data, pos)
+            val = data[pos:pos + n]; pos += n
+        elif wire == 0:
+            val, pos = _vi_dec(data, pos)
+        elif wire == 1:
+            val = data[pos:pos + 8]; pos += 8
+        elif wire == 5:
+            val = data[pos:pos + 4]; pos += 4
+        else:
+            break
+        out.setdefault(field, []).append(val)
+    return out
+
+def _metric_totals(raw: bytes) -> dict:
+    """Métrica de ChirpStack → {etiqueta: total del periodo} (p. ej. {"904300000": 44})."""
+    totals = {}
+    for ds in _proto_raw(raw if isinstance(raw, bytes) else b"").get(3, []):
+        d = _proto_raw(ds)
+        label = d.get(1, [b""])[0]
+        label = label.decode("utf-8", "replace") if isinstance(label, bytes) else str(label)
+        vals = []
+        for blob in d.get(2, []):   # floats empaquetados (o uno por uno, 4 bytes cada uno)
+            if isinstance(blob, bytes):
+                vals += _decode_floats(blob)
+        totals[label] = totals.get(label, 0) + int(round(sum(vals)))
+    return totals
+
+# Canales de subida: 64 de 125 kHz cada 200 kHz y 8 de 500 kHz cada 1.6 MHz; la sub-banda k agrupa
+# los canales 8(k-1)…8k-1 de 125 kHz y el 64+(k-1) de 500 kHz.
+_LORA_PLANS = (("US915", 902_300_000, 903_000_000), ("AU915", 915_200_000, 915_900_000))
+
+def _lora_channel(freq_hz: int) -> dict | None:
+    """Canal de subida (US915 o AU915) de una frecuencia; None si no cae en la rejilla."""
+    for plan, base125, base500 in _LORA_PLANS:
+        n, r = divmod(freq_hz - base125, 200_000)
+        if r == 0 and 0 <= n < 64:
+            return {"plan": plan, "canal": n, "sub_banda": n // 8 + 1, "ancho_khz": 125}
+        n, r = divmod(freq_hz - base500, 1_600_000)
+        if r == 0 and 0 <= n < 8:
+            return {"plan": plan, "canal": 64 + n, "sub_banda": n + 1, "ancho_khz": 500}
+    return None
+
+def _ch_ranges(chs: list) -> str:
+    """[8, 9, 10, 11, 65] → "8–11, 65"."""
+    out, run = [], []
+    for c in sorted(set(chs)):
+        if run and c == run[-1] + 1:
+            run.append(c)
+        else:
+            if run: out.append(run)
+            run = [c]
+    if run: out.append(run)
+    return ", ".join(f"{r[0]}–{r[-1]}" if len(r) > 2 else ", ".join(map(str, r)) for r in out)
+
+def channel_usage(per_freq: dict) -> dict:
+    """{frecuencia en Hz: mensajes} → canales, sub-bandas y canales callados, para el panel."""
+    rows, fuera = {}, []
+    for label, n in (per_freq or {}).items():
+        try:
+            f = int(round(float(label)))
+        except (TypeError, ValueError):
+            continue
+        if n <= 0:
+            continue
+        ch = _lora_channel(f)
+        if ch is None:
+            fuera.append({"mhz": round(f / 1e6, 4), "rx": n})
+            continue
+        row = rows.setdefault((ch["plan"], ch["canal"]), {**ch, "mhz": round(f / 1e6, 4), "rx": 0})
+        row["rx"] += n
+    total = sum(r["rx"] for r in rows.values()) + sum(x["rx"] for x in fuera)
+    activas = sorted({(r["plan"], r["sub_banda"]) for r in rows.values()})
+    # Los 8 canales de 125 kHz de cada sub-banda con tráfico aparecen aunque estén en cero: uno callado es una pista
+    for plan, sb in activas:
+        base = dict((p, b) for p, b, _ in _LORA_PLANS)[plan]
+        for n in range(8 * (sb - 1), 8 * sb):
+            rows.setdefault((plan, n), {"plan": plan, "canal": n, "sub_banda": sb, "ancho_khz": 125,
+                                        "mhz": round((base + n * 200_000) / 1e6, 4), "rx": 0})
+    canales = sorted(rows.values(), key=lambda r: (r["plan"], r["canal"]))
+    for r in canales:
+        r["pct"] = round(100 * r["rx"] / total, 1) if total else 0.0
+    sub_bandas, callados = [], []
+    for plan, sb in activas:
+        en_sb = [r for r in canales if r["plan"] == plan and r["sub_banda"] == sb]
+        de125 = [r for r in en_sb if r["ancho_khz"] == 125]
+        rx_sb = sum(r["rx"] for r in en_sb)
+        sub_bandas.append({
+            "plan": plan, "sub_banda": sb, "rx": rx_sb,
+            "pct": round(100 * rx_sb / total, 1) if total else 0.0,
+            "canales": _ch_ranges([r["canal"] for r in en_sb if r["rx"] > 0 or r["ancho_khz"] == 125]),
+            "mhz_min": min(r["mhz"] for r in de125), "mhz_max": max(r["mhz"] for r in de125),
+        })
+        # Con 40 mensajes o más en la sub-banda, a cada canal le tocarían unos 5: un cero ya no es casualidad
+        if sum(r["rx"] for r in de125) >= 40:
+            callados += [{"plan": plan, "canal": r["canal"], "mhz": r["mhz"]} for r in de125 if r["rx"] == 0]
+    return {"total": total, "sub_bandas": sub_bandas, "canales": canales, "callados": callados,
+            "fuera_de_plan": sorted(fuera, key=lambda x: -x["rx"])}
+
+# Canales por dispositivo (métricas de enlace de ChirpStack: suma de todos los gateways que lo oyeron)
+_dev_ch_cache: dict = {}
+_dev_ch_lock = threading.Lock()
+_DEV_CH_TTL = 300   # s
+
+def get_device_channels(dev_eui: str, days: int = 7) -> dict:
+    key = (dev_eui.lower(), days)
+    with _dev_ch_lock:
+        hit = _dev_ch_cache.get(key)
+    if hit and time.time() - hit[0] < _DEV_CH_TTL:
+        return hit[1]
+    now = int(datetime.now(timezone.utc).timestamp())
+    body = (_sf(1, dev_eui) + _msgf(2, _ts_bytes(now - days * 86400)) + _msgf(3, _ts_bytes(now)) +
+            _intf(4, 1))   # aggregation DAY=1
+    payload = _grpc_post("/api.DeviceService/GetLinkMetrics", body, CHIRPSTACK_KEY)
+    use = channel_usage(_metric_totals(_proto_raw(payload).get(4, [b""])[0]))
+    data = {
+        "rx": use["total"],
+        "canales": _ch_ranges([r["canal"] for r in use["canales"] if r["rx"] > 0]),
+        "sub_bandas": [{"plan": s["plan"], "sub_banda": s["sub_banda"]} for s in use["sub_bandas"]],
+        "fuera_de_plan": [x["mhz"] for x in use["fuera_de_plan"]],
+    }
+    with _dev_ch_lock:
+        if len(_dev_ch_cache) > 5000:
+            _dev_ch_cache.clear()
+        _dev_ch_cache[key] = (time.time(), data)
+    return data
 
 # ─── ChirpStack: all devices ──────────────────────────────────────────────────
 
@@ -890,6 +1032,29 @@ def api_all_devices(user=Depends(require_auth)):
         return {"total": total, "active_24h": active24, "active_7d": active7d, "devices": devices}
     except Exception as e:
         raise HTTPException(500, str(e))
+
+class DeviceChannelsBody(BaseModel):
+    dev_euis: list[str] = []
+    days: int = 7
+
+@app.post("/devices/channels")
+def api_device_channels(body: DeviceChannelsBody, user=Depends(require_auth)):
+    """Canales en los que se recibieron los dispositivos indicados (hasta 60 por llamada)."""
+    euis = []
+    for e in body.dev_euis[:60]:
+        e = (e or "").strip()
+        if re.fullmatch(r"[0-9a-fA-F]{16}", e) and e not in euis:
+            euis.append(e)
+    days = min(max(int(body.days or 7), 1), 30)
+    out = {}
+    if euis:
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for eui, fut in [(e, ex.submit(get_device_channels, e, days)) for e in euis]:
+                try:
+                    out[eui] = fut.result()
+                except Exception as err:
+                    out[eui] = {"error": str(err)}
+    return {"days": days, "devices": out}
 
 # ─── Gateway sites ────────────────────────────────────────────────────────────
 
