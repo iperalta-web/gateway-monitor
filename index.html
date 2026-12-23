@@ -6,6 +6,11 @@
 <title>Gateway Monitor — IotNet</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<!-- three.js para la vista 3D del terreno: solo se descarga al abrirla (import() dinámico) -->
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+             "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}
+</script>
 <style>
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body { font-family: 'Segoe UI', system-ui, sans-serif; background: #0f1117; color: #e1e4e8; min-height: 100vh; }
@@ -280,6 +285,62 @@ details.cov-details summary { cursor: pointer; font-size: .74rem; color: #8b949e
 .cov-oro-s { font-size: .62rem; color: #8b949e; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cov-pin { display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%;
   border: 2px solid #fff; color: #fff; font: 700 11px/1 sans-serif; box-shadow: 0 1px 4px rgba(0,0,0,.6); cursor: pointer; }
+
+/* ── Vista 3D del terreno ── */
+#t3d { position: fixed; inset: 0; z-index: 8600; display: none; background: #050d17; }
+#t3d.open { display: block; }
+#t3d-view { position: absolute; top: 0; left: 0; bottom: 0; right: 340px; overflow: hidden;
+  background: linear-gradient(to bottom, #050d17 0%, #10263b 55%, #2b4058 100%); }
+#t3d-view > canvas { position: absolute; top: 0; left: 0; z-index: 0; display: block; outline: none; touch-action: none; }
+.t3d-labels { position: absolute; top: 0; left: 0; z-index: 1; pointer-events: none; overflow: hidden; }
+.t3d-lbl { width: 0; height: 0; }
+.t3d-pin { position: absolute; left: -11px; top: -11px; width: 22px; height: 22px; border-radius: 50%; border: 2px solid #fff;
+  display: flex; align-items: center; justify-content: center; color: #fff; font: 700 11px/1 sans-serif;
+  box-shadow: 0 1px 5px rgba(0,0,0,.75); box-sizing: border-box; }
+.t3d-tag { position: absolute; left: 15px; top: -10px; white-space: nowrap; background: rgba(13,17,23,.82); color: #e1e4e8;
+  border: 1px solid rgba(255,255,255,.18); border-radius: 4px; padding: 2px 6px; font: 11px/1.3 'Segoe UI', system-ui, sans-serif; }
+.t3d-lbl.click .t3d-pin, .t3d-lbl.click .t3d-tag { pointer-events: auto; cursor: pointer; }
+.t3d-lbl.sel .t3d-pin { box-shadow: 0 0 0 3px #f0c040, 0 1px 5px rgba(0,0,0,.75); }
+.t3d-lbl.sel .t3d-tag { border-color: #f0c040; }
+.t3d-lbl.main .t3d-tag { font-weight: 700; font-size: 12px; left: 18px; top: -11px; }
+.t3d-head { position: absolute; z-index: 2; top: 12px; left: 14px; right: 70px; pointer-events: none; text-shadow: 0 1px 4px #000; }
+.t3d-head .t1 { font-size: 1rem; font-weight: 700; color: #fff; }
+.t3d-head .t2 { font-size: .72rem; color: #c9d1d9; margin-top: 2px; }
+.t3d-head .t3 { font-size: .66rem; color: #9aa5b1; margin-top: 4px; max-width: 520px; line-height: 1.4; }
+.t3d-compass { position: absolute; z-index: 2; top: 12px; right: 14px; width: 40px; height: 40px; border-radius: 50%;
+  background: rgba(13,17,23,.78); border: 1px solid #30363d; pointer-events: none; }
+.t3d-ndl { position: absolute; inset: 0; }
+.t3d-ndl::before { content: ''; position: absolute; left: 50%; top: 4px; margin-left: -6px; border-style: solid;
+  border-width: 0 6px 13px; border-color: transparent transparent #f85149; }
+.t3d-ndl b { position: absolute; left: 0; right: 0; bottom: 5px; text-align: center; font: 700 10px/1 sans-serif; color: #e1e4e8; }
+.t3d-status { position: absolute; z-index: 2; left: 14px; bottom: 30px; font-size: .72rem; color: #f0c040; text-shadow: 0 1px 3px #000; pointer-events: none; }
+.t3d-foot { position: absolute; z-index: 2; left: 14px; right: 14px; bottom: 9px; text-align: right;
+  font-size: .66rem; color: #aab4be; text-shadow: 0 1px 3px #000; pointer-events: none; }
+.t3d-pop { position: absolute; z-index: 4; display: none; width: 260px; background: #161b22; border: 1px solid #30363d; border-radius: 8px;
+  padding: 10px 12px; font-size: .74rem; color: #c9d1d9; box-shadow: 0 8px 24px rgba(0,0,0,.55); }
+.t3d-busy { position: absolute; z-index: 6; inset: 0; display: none; align-items: center; justify-content: center; flex-direction: column;
+  gap: 12px; color: #58a6ff; font-size: .9rem; background: rgba(5,13,23,.6); text-align: center; padding: 20px; }
+.t3d-side { position: absolute; top: 0; right: 0; bottom: 0; width: 340px; background: #0d1117; border-left: 1px solid #30363d;
+  overflow-y: auto; padding: 14px 14px 20px; }
+.t3d-seg { flex: 1; padding: 5px 4px; font-size: .74rem; background: #161b22; color: #8b949e; border: 1px solid #30363d; cursor: pointer; }
+.t3d-seg:first-child { border-radius: 6px 0 0 6px; }
+.t3d-seg:last-child { border-radius: 0 6px 6px 0; }
+.t3d-seg + .t3d-seg { border-left: none; }
+.t3d-seg.on { background: #1f6feb33; color: #58a6ff; border-color: #1f6feb; }
+.t3d-row { display: flex; align-items: center; gap: 8px; margin-top: 9px; font-size: .74rem; color: #c9d1d9; }
+.t3d-row input[type=range] { flex: 1; min-width: 0; accent-color: #a371f7; }
+.t3d-item { display: flex; gap: 8px; align-items: center; padding: 6px 7px; border: 1px solid #30363d; border-radius: 6px;
+  margin-top: 5px; cursor: pointer; background: #161b22; }
+.t3d-item:hover { border-color: #58a6ff; }
+.t3d-item.on { border-color: #f0c040; background: #1c1a10; }
+.t3d-ih { font-size: .74rem; color: #e1e4e8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.t3d-is { font-size: .66rem; color: #8b949e; }
+.t3d-det { margin-top: 8px; padding: 8px; border: 1px solid #30363d; border-radius: 6px; background: #161b22; }
+@media (max-width: 820px) {
+  #t3d-view { right: 0; bottom: 42vh; }
+  .t3d-side { top: auto; height: 42vh; width: 100%; border-left: none; border-top: 1px solid #30363d; }
+  .t3d-head .t3 { display: none; }
+}
 
 /* ── Scrollbar ── */
 ::-webkit-scrollbar{width:5px} ::-webkit-scrollbar-track{background:transparent} ::-webkit-scrollbar-thumb{background:#30363d;border-radius:3px}
@@ -614,6 +675,21 @@ details.cov-details summary { cursor: pointer; font-size: .74rem; color: #8b949e
 
 <!-- ── TOAST ──────────────────────────────────────────────────────────────── -->
 <div id="toast-container"></div>
+
+<!-- ── VISTA 3D DEL TERRENO (three.js) ────────────────────────────────────── -->
+<div id="t3d">
+  <div id="t3d-view">
+    <div class="t3d-head"><div class="t1" id="t3d-t1">🏔 Vista 3D del terreno</div><div class="t2" id="t3d-t2"></div>
+      <div class="t3" id="t3d-hint">Arrastra para girar · clic derecho o Ctrl + arrastrar para desplazar · rueda para acercar ·
+        clic en el terreno para ver un punto</div></div>
+    <div class="t3d-compass" title="Norte"><div class="t3d-ndl" id="t3d-ndl"><b>N</b></div></div>
+    <div class="t3d-status" id="t3d-status"></div>
+    <div class="t3d-foot"><span id="t3d-attr"></span></div>
+    <div class="t3d-pop" id="t3d-pop"></div>
+    <div class="t3d-busy" id="t3d-busy"></div>
+  </div>
+  <div class="t3d-side" id="t3d-side"></div>
+</div>
 
 <script>
 const API = '';
@@ -1903,6 +1979,8 @@ function covRender(res) {
       <button class="btn-sm" style="flex:1;border-color:#1f6feb;color:#58a6ff" onclick="covReport('docx')" title="Reporte ejecutivo en Word (.docx), editable">📝 Reporte Word</button>
       <button class="btn-sm" style="flex:1;border-color:#da3633;color:#ff7b72" onclick="covReport('pdf')" title="Reporte ejecutivo en PDF">📕 Reporte PDF</button>
     </div>
+    <button class="btn-sm" style="width:100%;margin:-4px 0 10px;border-color:#2ea043;color:#56d364" onclick="covOpen3D()"
+      title="Relieve en 3D con la mancha de cobertura y las líneas de vista de los perfiles">🏔 Vista 3D del terreno y los perfiles</button>
     <div class="kpi-row">
       <div class="kpi"><div class="kn">${s.area_cubierta_km2}</div><div class="kl">km² con cobertura</div></div>
       <div class="kpi"><div class="kn">${last.alcance_tipico_km}</div><div class="kl">km alcance típico (${esc(last.sf_label)})</div></div>
@@ -2607,6 +2685,7 @@ function covProfilesHtml(d) {
     <div class="cov-actions">
       <button class="btn-sm" onclick="covStartPick('lim')" title="Elegir en el mapa otro destino para el perfil L">📍 Mover el punto L</button>
       ${cov.oroLim ? '<button class="btn-sm" onclick="covResetLim()">↺ L al límite de cobertura</button>' : ''}
+      <button class="btn-sm" style="border-color:#2ea043;color:#56d364" onclick="covOpen3D()" title="Ver estos perfiles sobre el relieve en 3D">🏔 Ver en 3D</button>
     </div>`;
 }
 
@@ -2681,6 +2760,838 @@ async function covReport(fmt) {
   } finally {
     cov.reporting = false;
   }
+}
+
+// Vista 3D de la cobertura LoRa calculada: relieve, mancha, perfiles y enlaces analizados
+async function covOpen3D() {
+  const res = cov.result;
+  if (!res) { covMsg('Primero calcula una cobertura.', true); return; }
+  const gw = cov.gwId ? (window._gwMap || {})[cov.gwId] : null;
+  t3Open({
+    res, title: gw ? (gw.name || gw.gateway_id) : 'Sitio de cálculo',
+    profiles: runProfiles(false).then(o => o ? o.data.items : []),
+    links: cov.links.filter(a => map.distance([a.gateway.lat, a.gateway.lon], [res.site.lat, res.site.lon]) < 5),
+    search: covSearchFor(res), gateways: covGateways(),
+    analyzeLink: async (lat, lon) => {
+      const a = await covPost('/coverage/link', {gw_lat: res.site.lat, gw_lon: res.site.lon, dev_lat: lat, dev_lon: lon,
+                                                 params: res.params});
+      if (cov.result === res) {   // también queda en el panel, en el mapa y en el reporte
+        cov.links.push(a);
+        if (cov.links.length > 8) cov.links.shift();
+        covClearLink(); covDrawLink(a);
+        document.getElementById('cov-link').innerHTML = covLinkHtml(a);
+      }
+      return a;
+    },
+  });
+}
+
+// ── Vista 3D del terreno ──────────────────────────────────────────────────────
+// three.js se descarga solo al abrir la vista (import map en <head>). El relieve viene del mismo modelo de elevación del
+// cálculo (/coverage/terrain) y la Tierra se curva con k = 4/3 vista desde el gateway: así una recta desde la antena
+// despeja o choca con el terreno igual que en los perfiles. Coordenadas locales en metros desde el sitio: x = este,
+// z = sur, y = cota − cota del sitio − caída por curvatura; la exageración vertical escala todo el grupo `world`.
+// ctx: {res, title, profiles (promesa de perfiles), links, search, gateways, analyzeLink(lat, lon)}
+const T3_M = 6371000 * Math.PI / 180, T3_KRE = 4 / 3 * 6371000;
+const T3_IMG = {
+  sat: {url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        name: 'la imagen satelital', attr: 'Imagen © Esri, Maxar, Earthstar Geographics'},
+  map: {url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', name: 'el mapa', attr: 'Mapa © OpenStreetMap'},
+  rel: {name: 'el relieve', attr: ''},
+};
+const T3_PREFS = {img: 'sat', cov: true, covAlpha: 0.5, exag: 1.5, curtain: true, fresnel: true, labels: true, others: true};
+const t3 = {lib: null, s: null};
+
+function t3Prefs() {
+  let p = {}; try { p = JSON.parse(localStorage.getItem('gw_t3_prefs') || '{}'); } catch(e) {}
+  return Object.assign({}, T3_PREFS, p);
+}
+function t3SavePrefs(P) { try { localStorage.setItem('gw_t3_prefs', JSON.stringify(P)); } catch(e) {} }
+
+function t3Lib() {
+  if (!t3.lib) t3.lib = Promise.all([
+      import('three'), import('three/addons/controls/OrbitControls.js'), import('three/addons/renderers/CSS2DRenderer.js'),
+      import('three/addons/lines/Line2.js'), import('three/addons/lines/LineMaterial.js'), import('three/addons/lines/LineGeometry.js')])
+    .then(([THREE, oc, css, l2, lm, lg]) => ({THREE, OrbitControls: oc.OrbitControls, CSS2DRenderer: css.CSS2DRenderer,
+      CSS2DObject: css.CSS2DObject, Line2: l2.Line2, LineMaterial: lm.LineMaterial, LineGeometry: lg.LineGeometry}))
+    .catch(e => { t3.lib = null; throw new Error('No se pudo cargar la librería 3D (three.js): ' + e.message); });
+  return t3.lib;
+}
+
+// Cotas del servidor: por fila, diferencias sucesivas (uint16 LE, módulo 65536) comprimidas con zlib
+async function t3Heights(d) {
+  const bin = Uint8Array.from(atob(d.alturas), c => c.charCodeAt(0));
+  const buf = await new Response(new Blob([bin]).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer();
+  if (buf.byteLength !== d.nx * d.ny * 2) throw new Error('El relieve llegó incompleto');
+  const dv = new DataView(buf), z = new Float32Array(d.nx * d.ny);
+  for (let i = 0, k = 0; i < d.ny; i++) {
+    let q = 0;
+    for (let j = 0; j < d.nx; j++, k++) { q = (q + dv.getUint16(2 * k, true)) & 0xFFFF; z[k] = d.z_min + q * d.escala_m; }
+  }
+  return z;
+}
+
+function t3MercX(lon) { return (lon + 180) / 360; }
+function t3MercY(lat) { const r = lat * Math.PI / 180; return (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2; }
+function t3LatOfMercY(y) { return Math.atan(Math.sinh(Math.PI * (1 - 2 * y))) * 180 / Math.PI; }
+function t3XZ(S, lat, lon) { return [(lon - S.lon0) * T3_M * S.cos0, -(lat - S.lat0) * T3_M]; }
+function t3LatLon(S, x, z) { return [S.lat0 - z / T3_M, S.lon0 + x / (T3_M * S.cos0)]; }
+function t3Drop(x, z) { return (x * x + z * z) / (2 * T3_KRE); }
+function t3Elev(T, lat, lon) {   // cota bilineal en la malla del relieve
+  const [[s, w], [n, e]] = T.bounds;
+  const fx = Math.min(Math.max((lon - w) / (e - w) * (T.nx - 1), 0), T.nx - 1.000001);
+  const fy = Math.min(Math.max((n - lat) / (n - s) * (T.ny - 1), 0), T.ny - 1.000001);
+  const j = Math.floor(fx), i = Math.floor(fy), a = fx - j, b = fy - i, W = T.nx, z = T.z, k = i * W + j;
+  return (z[k] * (1 - a) + z[k + 1] * a) * (1 - b) + (z[k + W] * (1 - a) + z[k + W + 1] * a) * b;
+}
+function t3GroundY(S, lat, lon) { const [x, z] = t3XZ(S, lat, lon); return t3Elev(S.T, lat, lon) - S.zRef - t3Drop(x, z); }
+function t3Inside(S, lat, lon) { const [[s, w], [n, e]] = S.T.bounds; return lat > s && lat < n && lon > w && lon < e; }
+function t3PinColor(a) { return a.tipo === 'enlace' ? '#1f6feb' : covProfilePinColor(a); }
+
+// Caja del relieve: la mancha de cobertura, los perfiles, los enlaces y la búsqueda, con margen (máx. ±44 km del sitio)
+function t3Box(S, ext) {
+  const la0 = S.lat0, lo0 = S.lon0, cl = S.cos0;
+  let s = la0, n = la0, w = lo0, e = lo0;
+  const add = (la, lo) => { s = Math.min(s, la); n = Math.max(n, la); w = Math.min(w, lo); e = Math.max(e, lo); };
+  const around = (la, lo, m) => { add(la - m / T3_M, lo - m / (T3_M * cl)); add(la + m / T3_M, lo + m / (T3_M * cl)); };
+  around(la0, lo0, 1500);
+  if (ext) { add(ext.getSouth(), ext.getWest()); add(ext.getNorth(), ext.getEast()); }
+  S.items.forEach(a => add(a.dispositivo.lat, a.dispositivo.lon));
+  const sr = S.ctx.search;
+  if (sr) around(sr.centro.lat, sr.centro.lon, sr.radio_busqueda_km * 1000);
+  const pn = Math.max(400, (n - s) * T3_M * 0.1) / T3_M, pe = Math.max(400, (e - w) * T3_M * cl * 0.1) / (T3_M * cl);
+  const lim = 44000;
+  s = Math.max(s - pn, la0 - lim / T3_M); n = Math.min(n + pn, la0 + lim / T3_M);
+  w = Math.max(w - pe, lo0 - lim / (T3_M * cl)); e = Math.min(e + pe, lo0 + lim / (T3_M * cl));
+  return {s, w, n, e, wm: (e - w) * T3_M * cl, hm: (n - s) * T3_M};
+}
+
+async function t3Open(ctx) {
+  t3Close();
+  const S = {ctx, P: t3Prefs(), lat0: ctx.res.site.lat, lon0: ctx.res.site.lon, zRef: ctx.res.site.elev_msnm,
+             lineMats: [], labels: [], tiles: {}, items: [], sel: null};
+  S.cos0 = Math.cos(S.lat0 * Math.PI / 180);
+  t3.s = S;
+  document.getElementById('t3d').classList.add('open');
+  document.getElementById('t3d-t1').textContent = '🏔 Vista 3D · ' + ctx.title;
+  document.getElementById('t3d-t2').textContent = `${S.lat0.toFixed(5)}, ${S.lon0.toFixed(5)} · terreno ${ctx.res.site.elev_msnm} m s.n.m. + antena ${ctx.res.site.h_gw_m} m`;
+  document.getElementById('t3d-side').innerHTML = '';
+  document.getElementById('t3d-attr').textContent = '';
+  t3Status(S, ''); t3Pop(S, null);
+  const busy = document.getElementById('t3d-busy');
+  busy.style.display = 'flex';
+  busy.innerHTML = '⏳ Preparando la vista 3D: relieve, perfiles y librería 3D…';
+  try {
+    const img = await covLoadImg('data:image/png;base64,' + ctx.res.image.png_base64, false);
+    S.covImg = img; S.covPx = covCoverageExtent(img, ctx.res.image.bounds); S.covBounds = ctx.res.image.bounds;
+    const profiles = await ctx.profiles;
+    if (t3.s !== S) return;
+    S.items = [...(profiles || []), ...(ctx.links || []).map((a, i) =>
+      Object.assign({}, a, {clave: 'D' + (i + 1), etiqueta: 'Punto ' + (i + 1), tipo: 'enlace'}))];
+    S.box = t3Box(S, S.covPx.bounds);
+    S.span = Math.max(S.box.wm, S.box.hm);
+    const n = Math.round(Math.min(400, Math.max(160, S.span / 30)));
+    const [L, T] = await Promise.all([t3Lib(), covPost('/coverage/terrain', {south: S.box.s, west: S.box.w, north: S.box.n,
+                                                                              east: S.box.e, n})]);
+    if (t3.s !== S) return;
+    T.z = await t3Heights(T);
+    if (t3.s !== S) return;
+    S.L = L; S.T = T;
+    t3Build(S);
+    busy.style.display = 'none';
+    t3SetImage(S.P.img);
+  } catch(e) {
+    if (t3.s === S) busy.innerHTML = `<div style="color:#f85149">❌ ${esc(e.message)}</div>
+      <button class="btn-sm" onclick="t3Close()">Cerrar</button>`;
+  }
+}
+
+function t3Close() {
+  document.getElementById('t3d').classList.remove('open');
+  document.getElementById('t3d-pop').style.display = 'none';
+  const S = t3.s;
+  if (!S) return;
+  t3.s = null; S.dead = true;
+  if (S.raf) cancelAnimationFrame(S.raf);
+  if (S.ro) S.ro.disconnect();
+  if (S.ctl) S.ctl.dispose();
+  if (S.scene) S.scene.traverse(o => {
+    if (o.geometry) o.geometry.dispose();
+    if (o.material) { if (o.material.map) o.material.map.dispose(); o.material.dispose(); }
+  });
+  if (S.renderer) { S.renderer.dispose(); S.renderer.forceContextLoss(); S.renderer.domElement.remove(); }
+  if (S.labelR) S.labelR.domElement.remove();
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && t3.s) t3Close(); });
+
+function t3Status(S, txt, warn) {
+  const el = document.getElementById('t3d-status');
+  el.textContent = txt || '';
+  el.style.color = warn ? '#ff7b72' : '#f0c040';
+}
+
+function t3Attr(S) {
+  const a = T3_IMG[S.shownImg || 'rel'].attr;
+  document.getElementById('t3d-attr').textContent = 'Relieve: Copernicus GLO-30' + (a ? ' · ' + a : '');
+}
+
+// Malla del terreno (uv: Mercator, para las teselas) y la misma malla con uv en grados para la mancha de cobertura
+function t3TerrainGeo(S) {
+  const {THREE} = S.L, T = S.T, nx = T.nx, ny = T.ny, [[s, w], [n, e]] = T.bounds, cb = S.covBounds;
+  const N = nx * ny, pos = new Float32Array(N * 3), uv = new Float32Array(N * 2), uvc = new Float32Array(N * 2);
+  const mx0 = t3MercX(w), mx1 = t3MercX(e), my0 = t3MercY(n), my1 = t3MercY(s);
+  for (let i = 0, k = 0; i < ny; i++) {
+    const lat = n - (n - s) * i / (ny - 1), v = 1 - (t3MercY(lat) - my0) / (my1 - my0);
+    const vc = (lat - cb[0][0]) / (cb[1][0] - cb[0][0]);
+    for (let j = 0; j < nx; j++, k++) {
+      const lon = w + (e - w) * j / (nx - 1), [x, z] = t3XZ(S, lat, lon);
+      pos[3 * k] = x; pos[3 * k + 1] = T.z[k] - S.zRef - t3Drop(x, z); pos[3 * k + 2] = z;
+      uv[2 * k] = (t3MercX(lon) - mx0) / (mx1 - mx0); uv[2 * k + 1] = v;
+      uvc[2 * k] = (lon - cb[0][1]) / (cb[1][1] - cb[0][1]); uvc[2 * k + 1] = vc;
+    }
+  }
+  const idx = new Uint32Array((nx - 1) * (ny - 1) * 6);
+  for (let i = 0, k = 0; i < ny - 1; i++) for (let j = 0; j < nx - 1; j++) {
+    const a = i * nx + j, b = a + 1, c = a + nx, d = c + 1;
+    idx[k++] = a; idx[k++] = c; idx[k++] = b; idx[k++] = b; idx[k++] = c; idx[k++] = d;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  g.computeVertexNormals();
+  const gc = new THREE.BufferGeometry();
+  gc.setAttribute('position', g.getAttribute('position'));
+  gc.setAttribute('normal', g.getAttribute('normal'));
+  gc.setAttribute('uv', new THREE.BufferAttribute(uvc, 2));
+  gc.setIndex(g.getIndex());
+  return {g, gc};
+}
+
+// Paredes alrededor del relieve, para que se vea como un bloque de terreno
+function t3SkirtGeo(S, g) {
+  const {THREE} = S.L, nx = S.T.nx, ny = S.T.ny, P = g.getAttribute('position').array;
+  let ymin = Infinity, ymax = -Infinity;
+  for (let k = 1; k < P.length; k += 3) { ymin = Math.min(ymin, P[k]); ymax = Math.max(ymax, P[k]); }
+  const yb = ymin - Math.max(60, 0.08 * (ymax - ymin)), ring = [];
+  for (let j = 0; j < nx; j++) ring.push(j);
+  for (let i = 1; i < ny; i++) ring.push(i * nx + nx - 1);
+  for (let j = nx - 2; j >= 0; j--) ring.push((ny - 1) * nx + j);
+  for (let i = ny - 2; i >= 0; i--) ring.push(i * nx);
+  const pos = new Float32Array(ring.length * 6), idx = [];
+  ring.forEach((k, r) => {
+    pos.set([P[3 * k], P[3 * k + 1], P[3 * k + 2], P[3 * k], yb, P[3 * k + 2]], r * 6);
+    if (r) { const a = 2 * (r - 1), b = 2 * r; idx.push(a, a + 1, b, b, a + 1, b + 1); }
+  });
+  const sg = new THREE.BufferGeometry();
+  sg.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  sg.setIndex(idx);
+  sg.computeVertexNormals();
+  return sg;
+}
+
+// Relieve coloreado por altura (en Mercator, como las teselas); la luz de la escena le da el sombreado
+function t3ReliefCanvas(S) {
+  const T = S.T, [[s, w], [n, e]] = T.bounds;
+  const my0 = t3MercY(n), my1 = t3MercY(s), asp = (my1 - my0) / (t3MercX(e) - t3MercX(w));
+  const W = asp <= 1 ? 1024 : Math.max(2, Math.round(1024 / asp)), H = asp <= 1 ? Math.max(2, Math.round(1024 * asp)) : 1024;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+  const g = cv.getContext('2d'), im = g.createImageData(W, H), px = im.data;
+  const lo = T.z_min, span = Math.max(T.z_max - T.z_min, 1);
+  // tonos tierra y grises: no se confunden con los colores de la cobertura
+  const stops = [[0, [98, 104, 92]], [0.35, [150, 146, 126]], [0.65, [186, 170, 138]], [0.85, [150, 130, 110]], [1, [236, 232, 226]]];
+  for (let py = 0; py < H; py++) {
+    const lat = t3LatOfMercY(my0 + (py + 0.5) / H * (my1 - my0));
+    for (let qx = 0; qx < W; qx++) {
+      const h = t3Elev(T, lat, w + (qx + 0.5) / W * (e - w)), k = 4 * (py * W + qx);
+      let c = [43, 95, 138];   // mar
+      if (h > 0.5) {
+        const t = Math.min(1, Math.max(0, (h - lo) / span));
+        let m = 1; while (m < stops.length - 1 && stops[m][0] < t) m++;
+        const [t0, c0] = stops[m - 1], [t1, c1] = stops[m], f = (t - t0) / ((t1 - t0) || 1);
+        c = [0, 1, 2].map(q => c0[q] + (c1[q] - c0[q]) * f);
+      }
+      px[k] = c[0]; px[k + 1] = c[1]; px[k + 2] = c[2]; px[k + 3] = 255;
+    }
+  }
+  g.putImageData(im, 0, 0);
+  return cv;
+}
+
+// Teselas (satélite u OpenStreetMap) sobre la caja del relieve; el nivel se elige para no pasar de ~3000 px por lado
+async function t3TileCanvas(S, url, onProgress) {
+  const [[s, w], [n, e]] = S.T.bounds, maxPx = Math.min(3072, S.renderer.capabilities.maxTextureSize);
+  const dx = t3MercX(e) - t3MercX(w), dy = t3MercY(s) - t3MercY(n);
+  let z = 17;
+  while (z > 3 && (dx * 256 * 2 ** z > maxPx || dy * 256 * 2 ** z > maxPx)) z--;
+  const N = 2 ** z, x0 = t3MercX(w) * N * 256, x1 = t3MercX(e) * N * 256, y0 = t3MercY(n) * N * 256, y1 = t3MercY(s) * N * 256;
+  const cv = document.createElement('canvas');
+  cv.width = Math.max(2, Math.round(x1 - x0)); cv.height = Math.max(2, Math.round(y1 - y0));
+  const g = cv.getContext('2d'), jobs = [];
+  let done = 0, ok = 0, total = 0;
+  for (let tx = Math.floor(x0 / 256); tx <= Math.floor((x1 - 1e-6) / 256); tx++) {
+    for (let ty = Math.floor(y0 / 256); ty <= Math.floor((y1 - 1e-6) / 256); ty++) {
+      if (ty < 0 || ty >= N) continue;
+      total++;
+      const xx = ((tx % N) + N) % N;
+      const src = url.replace('{z}', z).replace('{x}', xx).replace('{y}', ty).replace('{s}', 'abc'[Math.abs(xx + ty) % 3]);
+      jobs.push(covLoadImg(src, true, 20000)
+        .then(im => { g.drawImage(im, tx * 256 - x0, ty * 256 - y0); ok++; }, () => {})
+        .finally(() => { done++; if (onProgress) onProgress(done, total); }));
+    }
+  }
+  await Promise.all(jobs);
+  return {cv, ok, total};
+}
+
+function t3SetBase(S, cv, kind) {
+  const {THREE} = S.L, tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = S.renderer.capabilities.getMaxAnisotropy();
+  const old = S.terrain.material.map;
+  S.terrain.material.map = tex;
+  S.terrain.material.needsUpdate = true;
+  if (old) old.dispose();
+  S.shownImg = kind;
+  // el relieve necesita luz rasante para leerse; a la foto y al mapa basta con un sombreado suave
+  S.amb.intensity = kind === 'rel' ? 1.3 : 2.3;
+  S.sun.intensity = kind === 'rel' ? 2.6 : 1.0;
+  t3Attr(S);
+  t3Invalidate(S);
+}
+
+async function t3SetImage(kind) {
+  const S = t3.s;
+  if (!S || !S.terrain) return;
+  if (kind !== S.P.img) { S.P.img = kind; t3SavePrefs(S.P); }
+  t3Side(S);
+  const tok = S.imgTok = (S.imgTok || 0) + 1;
+  if (kind === 'rel') { t3SetBase(S, S.relief, 'rel'); t3Status(S, ''); return; }
+  if (S.tiles[kind]) { t3SetBase(S, S.tiles[kind], kind); t3Status(S, ''); return; }
+  if (S.shownImg !== 'rel') t3SetBase(S, S.relief, 'rel');   // mientras llegan las teselas
+  const what = T3_IMG[kind].name;
+  t3Status(S, `⏳ Cargando ${what}…`);
+  const r = await t3TileCanvas(S, T3_IMG[kind].url, (d, n) => {
+    if (t3.s === S && S.imgTok === tok) t3Status(S, `⏳ Cargando ${what}: ${d} de ${n} teselas`);
+  });
+  if (t3.s !== S || S.imgTok !== tok) return;
+  if (!r.ok) { t3Status(S, `No se pudo cargar ${what}; se muestra el relieve.`, true); return; }
+  S.tiles[kind] = r.cv;
+  t3SetBase(S, r.cv, kind);
+  t3Status(S, r.ok < r.total ? `Faltaron ${r.total - r.ok} de ${r.total} teselas de ${what}.` : '', r.ok < r.total);
+}
+
+function t3Build(S) {
+  const {THREE, OrbitControls, CSS2DRenderer} = S.L, view = document.getElementById('t3d-view');
+  S.view = view; S.W = Math.max(1, view.clientWidth); S.H = Math.max(1, view.clientHeight);
+  let renderer;
+  try { renderer = new THREE.WebGLRenderer({antialias: true, alpha: true}); }
+  catch(e) { throw new Error('Este navegador no tiene WebGL activo y la vista 3D lo necesita.'); }
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(S.W, S.H);
+  renderer.setClearColor(0x000000, 0);
+  view.appendChild(renderer.domElement);
+  const labelR = new CSS2DRenderer();
+  labelR.setSize(S.W, S.H);
+  labelR.domElement.className = 't3d-labels';
+  view.appendChild(labelR.domElement);
+  const scene = new THREE.Scene();
+  scene.fog = new THREE.Fog(0x2b4058, 1e6, 2e6);   // la distancia se ajusta en cada cuadro
+  const cam = new THREE.PerspectiveCamera(45, S.W / S.H, 1, 1e6);
+  const ctl = new OrbitControls(cam, renderer.domElement);
+  Object.assign(ctl, {enableDamping: true, dampingFactor: 0.12, screenSpacePanning: false, maxPolarAngle: Math.PI * 0.495,
+                      minDistance: 15, maxDistance: S.span * 4, zoomToCursor: true});
+  S.amb = new THREE.AmbientLight(0xffffff, 2.3);
+  S.sun = new THREE.DirectionalLight(0xffffff, 1.0);
+  S.sun.position.set(-1, 1.3, -0.8);   // luz del noroeste, como un sombreado de relieve clásico
+  scene.add(S.amb, S.sun);
+  S.world = new THREE.Group();
+  S.world.scale.y = S.P.exag;
+  scene.add(S.world);
+  Object.assign(S, {renderer, labelR, scene, cam, ctl, compass: document.getElementById('t3d-ndl')});
+  const {g, gc} = t3TerrainGeo(S);
+  S.terrain = new THREE.Mesh(g, new THREE.MeshLambertMaterial({color: 0xffffff}));
+  S.world.add(S.terrain);
+  S.world.add(new THREE.Mesh(t3SkirtGeo(S, g), new THREE.MeshLambertMaterial({color: 0x4a3b2c, side: THREE.DoubleSide})));
+  // mancha de cobertura: otra capa sobre la misma malla, con su textura en grados y opacidad ajustable
+  const ct = new THREE.Texture(S.covImg);
+  ct.colorSpace = THREE.SRGBColorSpace;
+  ct.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  ct.needsUpdate = true;
+  S.covMesh = new THREE.Mesh(gc, new THREE.MeshLambertMaterial({map: ct, transparent: true, opacity: S.P.covAlpha,
+    depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4}));
+  S.covMesh.visible = S.P.cov;
+  S.covMesh.renderOrder = 1;
+  S.world.add(S.covMesh);
+  S.relief = t3ReliefCanvas(S);
+  t3SetBase(S, S.relief, 'rel');
+  ctl.addEventListener('change', () => t3Invalidate(S));
+  ctl.addEventListener('start', () => { S.anim = null; t3Pop(S, null); });
+  renderer.domElement.addEventListener('pointerdown', e => { S.down = [e.clientX, e.clientY, e.button]; });
+  renderer.domElement.addEventListener('pointerup', e => {
+    const d = S.down; S.down = null;
+    if (d && d[2] === 0 && !e.ctrlKey && !e.shiftKey && Math.hypot(e.clientX - d[0], e.clientY - d[1]) < 5) t3Pick(S, e);
+  });
+  S.ro = new ResizeObserver(() => t3Resize(S));
+  S.ro.observe(view);
+  t3Overlays(S);
+  t3Side(S);
+  t3Home(S, true);
+}
+
+function t3Resize(S) {
+  if (S.dead) return;
+  const W = Math.max(1, S.view.clientWidth), H = Math.max(1, S.view.clientHeight);
+  if (W === S.W && H === S.H) return;
+  S.W = W; S.H = H;
+  S.renderer.setSize(W, H); S.labelR.setSize(W, H);
+  S.cam.aspect = W / H; S.cam.updateProjectionMatrix();
+  S.lineMats.forEach(m => m.resolution.set(W, H));
+  t3Invalidate(S);
+}
+
+// Dibuja solo cuando algo cambia (cámara, capas, animación): no gasta GPU con la vista quieta
+function t3Invalidate(S) {
+  if (!S || S.raf || S.dead || !S.renderer) return;
+  S.raf = requestAnimationFrame(now => {
+    S.raf = 0;
+    if (S.dead) return;
+    let more = false;
+    if (S.anim) {
+      const A = S.anim, k = Math.min(1, (now - A.start) / A.ms), f = k < .5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+      S.cam.position.lerpVectors(A.p0, A.p1, f);
+      S.ctl.target.lerpVectors(A.t0, A.t1, f);
+      if (k >= 1) S.anim = null;
+      more = true;
+    }
+    if (S.ctl.update()) more = true;
+    t3Render(S);
+    if (more) t3Invalidate(S);
+  });
+}
+
+function t3Render(S) {
+  const d = S.cam.position.distanceTo(S.ctl.target);
+  S.cam.near = Math.max(0.5, d / 1000);
+  S.cam.far = d * 30 + S.span * 8;
+  S.cam.updateProjectionMatrix();
+  S.scene.fog.near = d * 1.5 + S.span * 0.5;
+  S.scene.fog.far = d * 5 + S.span * 2.5;
+  S.renderer.render(S.scene, S.cam);
+  S.labelR.render(S.scene, S.cam);
+  S.compass.style.transform = `rotate(${S.ctl.getAzimuthalAngle()}rad)`;
+}
+
+function t3FlyTo(S, pos, target, ms) {
+  S.anim = {p0: S.cam.position.clone(), t0: S.ctl.target.clone(), p1: pos, t1: target, start: performance.now(), ms: ms || 800};
+  t3Invalidate(S);
+}
+
+// Vista inicial: todo el relieve desde el sur-suroeste, a unos 35° sobre el horizonte
+function t3Home(S, instant) {
+  if (!S || !S.cam) return;
+  const {THREE} = S.L, b = S.box, E = S.P.exag, la = (b.s + b.n) / 2, lo = (b.w + b.e) / 2;
+  const [cx, cz] = t3XZ(S, la, lo), cy = t3GroundY(S, la, lo) * E;
+  const dist = Math.max(S.span * 0.8, t3FitDist(S, S.span * 0.95)), el = 0.62, az = -0.35;
+  const pos = new THREE.Vector3(cx + dist * Math.cos(el) * Math.sin(az), cy + dist * Math.sin(el), cz + dist * Math.cos(el) * Math.cos(az));
+  const tgt = new THREE.Vector3(cx, cy, cz);
+  if (!instant) { t3FlyTo(S, pos, tgt); return; }
+  S.cam.position.copy(pos); S.ctl.target.copy(tgt); S.ctl.update();
+  t3Invalidate(S);
+}
+
+function t3Line(S, parent, pts, color, width, o) {
+  const {THREE, Line2, LineMaterial, LineGeometry} = S.L;
+  o = o || {};
+  const geo = new LineGeometry();
+  geo.setPositions(pts.flat());
+  const see = o.depthTest !== false;
+  const mat = new LineMaterial({color: new THREE.Color(color), linewidth: width, transparent: o.opacity != null,
+                                opacity: o.opacity != null ? o.opacity : 1, depthTest: see, depthWrite: see,
+                                dashed: !!o.dash, dashSize: o.dash || 1, gapSize: (o.dash || 1) * 0.8});
+  mat.resolution.set(S.W, S.H);
+  const line = new Line2(geo, mat);
+  if (o.dash) line.computeLineDistances();
+  line.renderOrder = o.renderOrder || 0;
+  S.lineMats.push(mat);
+  parent.add(line);
+  return line;
+}
+
+// Etiqueta HTML anclada a un punto 3D: círculo (clave) y, si se piden nombres, un rótulo a la derecha
+function t3Label(S, parent, p, o) {
+  const el = document.createElement('div'), sz = o.size || 22;
+  el.className = 't3d-lbl' + (o.onclick ? ' click' : '') + (o.sel ? ' sel' : '') + (o.main ? ' main' : '');
+  el.innerHTML = `<span class="t3d-pin" style="background:${o.color};width:${sz}px;height:${sz}px;left:${-sz / 2}px;top:${-sz / 2}px;` +
+                 `font-size:${sz >= 22 ? 11 : 9}px">${esc(o.pin || '')}</span>` +
+                 (o.tag && S.P.labels ? `<span class="t3d-tag" style="left:${sz / 2 + 4}px">${esc(o.tag)}</span>` : '');
+  if (o.tip) el.title = o.tip;
+  if (o.onclick) el.addEventListener('click', o.onclick);
+  const obj = new S.L.CSS2DObject(el);
+  obj.position.set(p[0], p[1], p[2]);
+  parent.add(obj);
+  S.labels.push({obj, o});
+  return obj;
+}
+
+function t3DropOverlays(S) {
+  if (!S.over) return;
+  S.over.traverse(o => {
+    if (o.element) o.element.remove();
+    if (o.geometry) o.geometry.dispose();
+    if (o.material) o.material.dispose();
+  });
+  S.world.remove(S.over);
+  S.over = null; S.lineMats = []; S.labels = [];
+}
+
+// Gateway, otros gateways del monitor y, por perfil: línea de vista, corte del terreno, cortina y zona de Fresnel
+function t3Overlays(S) {
+  const {THREE} = S.L, P = S.P, site = S.ctx.res.site;
+  t3DropOverlays(S);
+  const g = S.over = new THREE.Group();
+  S.world.add(g);
+  t3Line(S, g, [[0, t3GroundY(S, S.lat0, S.lon0) - 4, 0], [0, site.h_gw_m, 0]], '#ffffff', 3);
+  t3Label(S, g, [0, site.h_gw_m, 0], {pin: '📡', color: '#a371f7', size: 28, tag: S.ctx.title, main: true,
+    tip: `${S.ctx.title}: terreno ${site.elev_msnm} m s.n.m. + antena ${site.h_gw_m} m`});
+  if (P.others) (S.ctx.gateways || []).forEach(gw => {
+    const la = +gw.latitude, lo = +gw.longitude;
+    if (!t3Inside(S, la, lo) || map.distance([la, lo], [S.lat0, S.lon0]) < 30) return;
+    const [x, z] = t3XZ(S, la, lo), y0 = t3GroundY(S, la, lo);
+    t3Line(S, g, [[x, y0 - 4, z], [x, y0 + 15, z]], '#c9d1d9', 2);
+    t3Label(S, g, [x, y0 + 15, z], {pin: '▲', color: '#30363d', size: 16, tag: gw.name || gw.gateway_id,
+      tip: 'Gateway del monitor: ' + (gw.name || gw.gateway_id)});
+  });
+  S.items.forEach(a => t3Item(S, g, a));
+  t3Invalidate(S);
+}
+
+function t3Item(S, g, a) {
+  const P = S.P, sel = S.sel === a.clave, col = covVerdictColor(a), pr = a.perfil;
+  const [xt, zt] = t3XZ(S, a.dispositivo.lat, a.dispositivo.lon), D = a.distancia_km * 1000;
+  const yA = a.gateway.elev_msnm + a.gateway.h_m - S.zRef;
+  const yB = a.dispositivo.elev_msnm + a.dispositivo.h_m - S.zRef - t3Drop(xt, zt);
+  // línea de vista: sólida donde se ve (con contorno blanco, para distinguirla de la mancha del mismo color) y
+  // punteada y tenue donde la tapa el terreno
+  t3Line(S, g, [[0, yA, 0], [xt, yB, zt]], '#ffffff', sel ? 9 : 6, {opacity: .6});
+  t3Line(S, g, [[0, yA, 0], [xt, yB, zt]], col, sel ? 5 : 3);
+  t3Line(S, g, [[0, yA, 0], [xt, yB, zt]], col, 2, {depthTest: false, opacity: .55, dash: Math.max(D / 70, 15), renderOrder: 5});
+  if (pr && pr.dist_km.length > 1) {
+    const last = pr.dist_km[pr.dist_km.length - 1] || 1;
+    const terr = pr.dist_km.map((d, i) => {
+      const f = d / last, x = f * xt, z = f * zt;
+      return [x, pr.terreno_m[i] - S.zRef - t3Drop(x, z), z, f];
+    });
+    // corte del terreno a lo largo del trayecto: el mismo perfil del panel y del reporte, sobre el relieve
+    t3Line(S, g, terr.map(([x, y, z]) => [x, y + 2, z]), '#ffd33d', sel ? 3 : 2);
+    if (P.curtain) {
+      g.add(t3Curtain(S, terr, yA, yB, '#bfe9ff', sel ? .3 : .16, false));   // aire entre el terreno y la línea de vista
+      g.add(t3Curtain(S, terr, yA, yB, '#b07a3c', sel ? .75 : .5, true));    // terreno que la tapa (se ve a través)
+    }
+    if (sel && P.fresnel) g.add(t3Fresnel(S, a, xt, zt, yA, yB, D));
+  }
+  if (a.obstaculo) {
+    const o = a.obstaculo, [x, z] = t3XZ(S, o.lat, o.lon);
+    t3Label(S, g, [x, o.cota_terreno_msnm - S.zRef - t3Drop(x, z), z], {pin: '', color: '#f85149', size: 11, obstacle: true,
+      tip: `Obstáculo dominante del perfil ${a.clave}: cota ${o.cota_terreno_msnm} m, a ${(o.dist_desde_gateway_m / 1000).toFixed(2)} km del gateway`});
+  }
+  t3Label(S, g, [xt, yB, zt], {pin: a.clave, color: t3PinColor(a), sel,
+    tag: `${a.etiqueta} · ${a.distancia_km} km · ${a.rssi_previsto_dbm} dBm`,
+    tip: `${a.etiqueta}: ${a.veredicto}. Clic para verlo de lado.`, onclick: () => t3Select(a.clave, true)});
+}
+
+// Cortina vertical a lo largo del trayecto. blocked = false: el aire entre el corte del terreno y la línea de vista
+// (cuánto despeja en cada tramo). blocked = true: el terreno que sobresale de la línea de vista, visible a través del
+// relieve, como en el perfil 2D.
+function t3Curtain(S, terr, yA, yB, color, opacity, blocked) {
+  const {THREE} = S.L, pos = new Float32Array(terr.length * 6), idx = [];
+  terr.forEach(([x, y, z, f], i) => {
+    const yr = yA + (yB - yA) * f;
+    pos.set(blocked ? [x, Math.min(yr, y), z, x, y, z] : [x, y, z, x, Math.max(yr, y), z], i * 6);
+    if (i) { const a = 2 * (i - 1), b = 2 * i; idx.push(a, b, a + 1, a + 1, b, b + 1); }
+  });
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setIndex(idx);
+  const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({color, transparent: true, opacity, side: THREE.DoubleSide,
+                                                            depthWrite: false, depthTest: !blocked}));
+  m.renderOrder = blocked ? 4 : 2;
+  return m;
+}
+
+// Distancia a la que la cámara (FOV vertical de 45°) abarca `ancho` metros a lo ancho de la vista
+function t3FitDist(S, ancho) {
+  return ancho / (2 * Math.tan(S.cam.fov * Math.PI / 360) * Math.min(S.W / S.H, 1.8));
+}
+
+// Primera zona de Fresnel alrededor de la línea de vista (radio √(λ·d1·d2/D)), como un tubo translúcido
+function t3Fresnel(S, a, xt, zt, yA, yB, D) {
+  const {THREE} = S.L, lam = 299.792458 / ((a.params && a.params.freq_mhz) || 915);
+  const NS = 80, NR = 18, len = Math.hypot(xt, zt) || 1, ux = -zt / len, uz = xt / len;
+  const pos = new Float32Array((NS + 1) * NR * 3), idx = [];
+  for (let i = 0, k = 0; i <= NS; i++) {
+    const f = i / NS, d1 = f * D, r = Math.sqrt(Math.max(lam * d1 * (D - d1) / D, 0));
+    const cx = f * xt, cy = yA + (yB - yA) * f, cz = f * zt;
+    for (let j = 0; j < NR; j++, k += 3) {
+      const t = j / NR * 2 * Math.PI, c = Math.cos(t) * r;
+      pos[k] = cx + ux * c; pos[k + 1] = cy + Math.sin(t) * r; pos[k + 2] = cz + uz * c;
+    }
+  }
+  for (let i = 0; i < NS; i++) for (let j = 0; j < NR; j++) {
+    const p = i * NR + j, q = i * NR + (j + 1) % NR;
+    idx.push(p, p + NR, q, q, p + NR, q + NR);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setIndex(idx);
+  const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({color: '#58a6ff', transparent: true, opacity: .22,
+                                                            side: THREE.DoubleSide, depthWrite: false}));
+  m.renderOrder = 3;
+  return m;
+}
+
+function t3Select(clave, fly) {
+  const S = t3.s;
+  if (!S || !S.over) return;
+  S.sel = clave;
+  t3Overlays(S);
+  t3Side(S);
+  if (fly) t3FramePath(S);
+}
+
+// Encuadra el perfil elegido visto de lado (desde el lado donde ya está la cámara), o se acerca a su obstáculo
+function t3FramePath(S, toObstacle) {
+  const a = S && S.items.find(x => x.clave === S.sel);
+  if (!a) return;
+  const {THREE} = S.L, E = S.P.exag, [xt, zt] = t3XZ(S, a.dispositivo.lat, a.dispositivo.lon), len = Math.hypot(xt, zt) || 1;
+  const yA = a.gateway.elev_msnm + a.gateway.h_m - S.zRef;
+  const yB = a.dispositivo.elev_msnm + a.dispositivo.h_m - S.zRef - t3Drop(xt, zt);
+  let cx = xt / 2, cz = zt / 2, dist = Math.max(500, t3FitDist(S, len * 1.2)), yl = (yA + yB) / 2;
+  if (toObstacle && a.obstaculo) {
+    [cx, cz] = t3XZ(S, a.obstaculo.lat, a.obstaculo.lon);
+    dist = Math.max(250, t3FitDist(S, Math.max(500, len * 0.3)));
+    yl = yA + (yB - yA) * Math.min(1, Math.hypot(cx, cz) / len);
+  }
+  // a media altura entre el terreno y la línea de vista, casi de canto para leerlo como el perfil 2D
+  const cy = (t3GroundY(S, ...t3LatLon(S, cx, cz)) + yl) / 2 * E;
+  let nx = -zt / len, nz = xt / len;
+  const c = S.cam.position;
+  if ((c.x - cx) * nx + (c.z - cz) * nz < 0) { nx = -nx; nz = -nz; }
+  const el = 0.2;
+  t3FlyTo(S, new THREE.Vector3(cx + nx * dist * Math.cos(el), cy + dist * Math.sin(el), cz + nz * dist * Math.cos(el)),
+          new THREE.Vector3(cx, cy, cz));
+}
+
+// Cámara junto a la antena, mirando al punto del perfil: lo que "ve" el gateway
+function t3FromAntenna() {
+  const S = t3.s, a = S && S.items.find(x => x.clave === S.sel);
+  if (!a) return;
+  const {THREE} = S.L, E = S.P.exag, [xt, zt] = t3XZ(S, a.dispositivo.lat, a.dispositivo.lon), len = Math.hypot(xt, zt) || 1;
+  const yA = (a.gateway.elev_msnm + a.gateway.h_m - S.zRef) * E;
+  const yB = (a.dispositivo.elev_msnm + a.dispositivo.h_m - S.zRef - t3Drop(xt, zt)) * E;
+  const back = Math.min(80, len * 0.03);
+  t3FlyTo(S, new THREE.Vector3(-xt / len * back, yA + 8 * E, -zt / len * back), new THREE.Vector3(xt, yB, zt));
+}
+
+function t3SetExag(v) {
+  const S = t3.s;
+  if (!S || !S.world) return;
+  const k = v / S.P.exag, dy = S.ctl.target.y * (k - 1);
+  S.P.exag = v; t3SavePrefs(S.P);
+  S.world.scale.y = v;
+  S.cam.position.y += dy; S.ctl.target.y += dy;   // la cámara sigue al terreno sin brincar
+  const lb = document.getElementById('t3d-exag');
+  if (lb) lb.textContent = v + '×';
+  t3Invalidate(S);
+}
+
+function t3Pref(k, v) {
+  const S = t3.s;
+  if (!S || !S.world) return;
+  S.P[k] = v; t3SavePrefs(S.P);
+  if (k === 'cov') S.covMesh.visible = v;
+  else if (k === 'covAlpha') S.covMesh.material.opacity = v;
+  else {
+    t3Overlays(S);
+    if (k === 'curtain' || k === 'fresnel') t3Side(S);   // sus explicaciones en el panel dependen de la casilla
+    return;
+  }
+  t3Invalidate(S);
+}
+
+// Clic en el terreno: cota, distancia, zona de cobertura prevista y opción de analizar la línea de vista hasta ahí
+function t3Pick(S, e) {
+  const {THREE} = S.L, r = S.renderer.domElement.getBoundingClientRect();
+  const rc = new THREE.Raycaster();
+  rc.setFromCamera(new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1), S.cam);
+  const hit = rc.intersectObject(S.terrain, false)[0];
+  if (!hit) { t3Pop(S, null); return; }
+  const [lat, lon] = t3LatLon(S, hit.point.x, hit.point.z);
+  t3Pop(S, {lat, lon, x: e.clientX - r.left, y: e.clientY - r.top});
+}
+
+function t3TierAt(S, lat, lon) {
+  const c = S.covPx, [[s, w], [n, e]] = S.covBounds;
+  const i = Math.floor((lon - w) / (e - w) * c.w), j = Math.floor((n - lat) / (n - s) * c.h);
+  if (i < 0 || j < 0 || i >= c.w || j >= c.h) return null;
+  const k = 4 * (j * c.w + i);
+  if (!c.px[k + 3]) return null;
+  let best = null, bd = Infinity;
+  (S.ctx.res.tiers || []).forEach(t => {
+    const v = parseInt(t.color.slice(1), 16);
+    const d = Math.abs((v >> 16) - c.px[k]) + Math.abs(((v >> 8) & 255) - c.px[k + 1]) + Math.abs((v & 255) - c.px[k + 2]);
+    if (d < bd) { bd = d; best = t; }
+  });
+  return best;
+}
+
+function t3Pop(S, p) {
+  const box = document.getElementById('t3d-pop');
+  if (!p || !S) { box.style.display = 'none'; return; }
+  const z = t3Elev(S.T, p.lat, p.lon), dkm = map.distance([S.lat0, S.lon0], [p.lat, p.lon]) / 1000, t = t3TierAt(S, p.lat, p.lon);
+  box.innerHTML = `
+    <div style="display:flex;justify-content:space-between;gap:8px"><b>📍 ${p.lat.toFixed(5)}, ${p.lon.toFixed(5)}</b>
+      <a href="#" onclick="t3Pop(t3.s, null);return false" style="color:#8b949e;text-decoration:none">✕</a></div>
+    <div class="cov-note">Terreno ${Math.round(z)} m s.n.m. · a ${dkm.toFixed(2)} km del gateway</div>
+    <div class="cov-note">Cobertura prevista: ${t ? `<span class="cov-sw" style="background:${t.color}"></span>${esc(t.name)} · ${esc(t.sf_label)}` : 'sin cobertura'}</div>
+    ${S.ctx.analyzeLink && dkm >= 0.03 ? `<button class="btn-sm" style="width:100%;margin-top:8px;border-color:#6e40c9;color:#d2a8ff"
+      onclick="t3AnalyzeAt(${p.lat}, ${p.lon}, this)">📡 Línea de vista desde el gateway</button>` : ''}`;
+  box.style.display = 'block';
+  box.style.left = Math.min(Math.max(8, p.x + 12), S.W - box.offsetWidth - 8) + 'px';
+  box.style.top = Math.min(Math.max(8, p.y + 12), S.H - box.offsetHeight - 8) + 'px';
+}
+
+async function t3AnalyzeAt(lat, lon, btn) {
+  const S = t3.s;
+  if (!S || !S.ctx.analyzeLink) return;
+  btn.disabled = true; btn.textContent = '⏳ Analizando el perfil…';
+  try {
+    const a = await S.ctx.analyzeLink(lat, lon);
+    if (t3.s !== S) return;
+    const n = S.items.filter(x => x.tipo === 'enlace').length + 1;
+    S.items.push(Object.assign({}, a, {clave: 'D' + n, etiqueta: 'Punto ' + n, tipo: 'enlace'}));
+    t3Pop(S, null);
+    t3Select('D' + n, true);
+  } catch(e) {
+    btn.disabled = false; btn.textContent = '❌ ' + e.message;
+  }
+}
+
+function t3Side(S) {
+  const P = S.P, res = S.ctx.res, T = S.T, a = S.items.find(x => x.clave === S.sel);
+  const seg = (k, t) => `<button class="t3d-seg${P.img === k ? ' on' : ''}" onclick="t3SetImage('${k}')">${t}</button>`;
+  const chk = (k, t) => `<label class="cov-check" style="margin-top:7px"><input type="checkbox" ${P[k] ? 'checked' : ''}
+    onchange="t3Pref('${k}', this.checked)">${t}</label>`;
+  const short = x => x.veredicto.startsWith('LIBRE') ? 'libre' : x.veredicto.startsWith('LÍNEA') ? 'Fresnel invadido' : 'obstruida';
+  const items = S.items.map(x => `
+    <div class="t3d-item${x.clave === S.sel ? ' on' : ''}" onclick="t3Select('${esc(x.clave)}', true)" title="Ver este perfil de lado">
+      <span class="cov-pin" style="background:${t3PinColor(x)};width:20px;height:20px;font-size:10px;flex:none">${esc(x.clave)}</span>
+      <div style="min-width:0;flex:1"><div class="t3d-ih">${esc(x.etiqueta)}</div>
+        <div class="t3d-is">${x.distancia_km} km ${esc(x.rumbo || (Math.round(x.rumbo_deg) + '°'))} ·
+          <span style="color:${covVerdictColor(x)}">${short(x)}</span> · ${x.rssi_previsto_dbm} dBm</div></div>
+    </div>`).join('');
+  const col = a ? covVerdictColor(a) : '';
+  const det = a ? `
+    <div class="t3d-det">
+      <div class="cov-oro-h" style="margin-bottom:6px"><b>${esc(a.clave)}</b> · ${esc(a.etiqueta)}</div>
+      <span class="cov-verdict" style="background:${col}22;color:${col};border:1px solid ${col}">${esc(a.veredicto)}</span>
+      <div class="cov-note">${a.distancia_km} km · ${a.rssi_previsto_dbm} dBm previstos ·
+        ${a.mejor_sf ? 'SF' + a.mejor_sf + (a.mejor_dr ? ' (' + esc(a.mejor_dr) + ')' : '') : 'sin cobertura'}</div>
+      ${covProfileSvgCore(a, false, false)}
+      ${a.obstaculo ? `<div class="cov-note">⛰ ${covObstacleText(a)}</div>` : ''}
+      <div class="cov-actions">
+        <button class="btn-sm" onclick="t3FramePath(t3.s)">🎯 Ver de lado</button>
+        ${a.obstaculo ? '<button class="btn-sm" onclick="t3FramePath(t3.s, true)">⛰ Ir al obstáculo</button>' : ''}
+        <button class="btn-sm" onclick="t3FromAntenna()">👁 Desde la antena</button>
+      </div>
+      ${P.fresnel ? '<div class="cov-hint">El tubo azul es la 1.ª zona de Fresnel: acércate al obstáculo para ver si el terreno la invade.</div>' : ''}
+    </div>` : '<div class="cov-hint" style="margin-top:6px">Elige un perfil para verlo de lado, con su zona de Fresnel.</div>';
+  document.getElementById('t3d-side').innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px">
+      <div class="sp-title">🏔 Vista 3D del terreno</div>
+      <button class="btn-sm" onclick="t3Close()" title="Cerrar (Esc)">✕ Cerrar</button>
+    </div>
+    <div class="sp-section-title">Imagen sobre el relieve</div>
+    <div style="display:flex">${seg('sat', '🛰 Satélite')}${seg('map', '🗺 Mapa')}${seg('rel', '⛰ Relieve')}</div>
+    <div class="t3d-row">
+      <label class="cov-check" style="margin:0;flex:none"><input type="checkbox" ${P.cov ? 'checked' : ''}
+        onchange="t3Pref('cov', this.checked)">Cobertura</label>
+      <input type="range" min="0.15" max="0.9" step="0.05" value="${P.covAlpha}" oninput="t3Pref('covAlpha', +this.value)"
+        title="Opacidad de la mancha de cobertura">
+    </div>
+    <div class="t3d-row"><span style="flex:none">Exageración vertical</span>
+      <input type="range" min="1" max="6" step="0.5" value="${P.exag}" oninput="t3SetExag(+this.value)">
+      <b id="t3d-exag" style="min-width:30px;text-align:right">${P.exag}×</b></div>
+    ${chk('curtain', 'Cortina entre el terreno y la línea de vista')}
+    ${chk('fresnel', 'Zona de Fresnel del perfil elegido')}
+    ${chk('labels', 'Nombres junto a los puntos')}
+    ${chk('others', 'Otros gateways del monitor')}
+    <div class="sp-section-title">Perfiles (${S.items.length})</div>
+    <div class="cov-hint">Línea de vista desde la antena: <span style="color:#56d364">libre</span> ·
+      <span style="color:#f0c040">Fresnel invadido</span> · <span style="color:#f85149">obstruida</span>; punteada donde la tapa
+      el terreno. En <span style="color:#ffd33d">amarillo</span>, el corte del terreno (el mismo perfil del reporte)${P.curtain ?
+      '; la cortina marca el aire libre bajo la línea (<span style="color:#bfe9ff">azul claro</span>) y el terreno que la tapa (<span style="color:#d09a5c">café</span>)' : ''}.</div>
+    ${items || '<div class="cov-hint">Sin perfiles todavía.</div>'}
+    ${det}
+    <div class="sp-section-title">Cobertura</div>
+    ${res.tiers.map(t => `<div class="cov-note" style="margin:2px 0"><span class="cov-sw" style="background:${t.color}"></span>${esc(t.name)} · ${esc(t.sf_label)}</div>`).join('')}
+    <div class="cov-actions">
+      <button class="btn-sm" style="flex:1" onclick="t3Home(t3.s)">⟲ Vista inicial</button>
+      <button class="btn-sm" style="flex:1" onclick="t3Snapshot()">📷 Descargar imagen</button>
+    </div>
+    <div class="cov-hint" style="margin-top:10px">Relieve: Copernicus GLO-30, el mismo modelo de superficie del cálculo (malla de
+      ${T.nx} × ${T.ny} puntos, uno cada ~${Math.round(Math.max(T.paso_m.x, T.paso_m.y))} m). La Tierra se curva con k = 4/3 vista
+      desde el gateway, así la línea de vista choca o despeja igual que en el perfil. Clic en el terreno para ver un punto y
+      trazar su línea de vista.</div>`;
+}
+
+// Imagen PNG de la vista: el lienzo 3D más las etiquetas, la leyenda y los créditos dibujados encima
+function t3Snapshot() {
+  const S = t3.s;
+  if (!S || !S.renderer) return;
+  t3Render(S);
+  const src = S.renderer.domElement, k = src.width / S.W;
+  const cv = document.createElement('canvas'); cv.width = src.width; cv.height = src.height;
+  const g = cv.getContext('2d');
+  const gr = g.createLinearGradient(0, 0, 0, cv.height);
+  gr.addColorStop(0, '#050d17'); gr.addColorStop(.55, '#10263b'); gr.addColorStop(1, '#2b4058');
+  g.fillStyle = gr; g.fillRect(0, 0, cv.width, cv.height);
+  g.drawImage(src, 0, 0);
+  g.scale(k, k);
+  const v = new S.L.THREE.Vector3();
+  S.labels.forEach(({obj, o}) => {
+    obj.getWorldPosition(v); v.project(S.cam);
+    if (v.z < -1 || v.z > 1 || Math.abs(v.x) > 1.05 || Math.abs(v.y) > 1.05) return;
+    const x = (v.x + 1) / 2 * S.W, y = (1 - v.y) / 2 * S.H, r = (o.size || 22) / 2;
+    if (o.tag && S.P.labels) {
+      g.font = `${o.main ? 'bold 12px' : '11px'} sans-serif`;
+      const tw = g.measureText(o.tag).width;
+      g.fillStyle = 'rgba(13,17,23,.85)'; g.fillRect(x + r + 4, y - 9, tw + 12, 18);
+      g.fillStyle = '#e1e4e8'; g.fillText(o.tag, x + r + 10, y + 4);
+    }
+    covCanvasPin(g, x, y, o.pin || '', o.color, r);
+  });
+  const head = document.getElementById('t3d-t1').textContent, sub = document.getElementById('t3d-t2').textContent;
+  g.fillStyle = '#fff'; g.font = 'bold 16px sans-serif'; g.fillText(head, 14, 28);
+  g.fillStyle = '#c9d1d9'; g.font = '12px sans-serif'; g.fillText(sub, 14, 46);
+  const rows = (S.P.cov ? S.ctx.res.tiers.map(t => [t.color, `${t.name} · ${t.sf_label}`]) : [])
+    .concat([['#56d364', 'Línea de vista libre'], ['#f0c040', 'Fresnel invadido'], ['#f85149', 'Obstruida'],
+             ['#ffd33d', 'Corte del terreno']])
+    .concat(S.P.curtain ? [['#b07a3c', 'Terreno que tapa la línea']] : []);
+  covCanvasLegend({g, W: S.W, H: S.H}, 'Cobertura LoRaWAN y perfiles', rows, true);
+  const attr = document.getElementById('t3d-attr').textContent + ` · exageración vertical ${S.P.exag}×`;
+  g.font = '11px sans-serif';
+  const aw = g.measureText(attr).width + 12;
+  g.fillStyle = 'rgba(255,255,255,.88)'; g.fillRect(S.W - aw - 4, S.H - 22, aw, 17);
+  g.fillStyle = '#333'; g.fillText(attr, S.W - aw + 2, S.H - 9);
+  cv.toBlob(b => {
+    if (!b) return;
+    const el = document.createElement('a');
+    el.href = URL.createObjectURL(b);
+    el.download = `Vista3D_${S.lat0.toFixed(5)}_${S.lon0.toFixed(5)}.png`;
+    document.body.appendChild(el); el.click(); el.remove();
+    setTimeout(() => URL.revokeObjectURL(el.href), 30000);
+  }, 'image/png');
 }
 
 // ── Cobertura Sigfox con terreno real (método del skill radio-planning) ─────────

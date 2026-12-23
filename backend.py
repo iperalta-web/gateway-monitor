@@ -1151,6 +1151,19 @@ def api_coverage_orography(body: OrographyBody, user=Depends(require_auth)):
     return _coverage_call("los perfiles del terreno", lc.orography, body.lat, body.lon, body.params, body.dist_km,
                           body.targets)
 
+# Relieve para la vista 3D: cotas del mismo modelo de elevación del cálculo en una malla sobre la caja pedida
+class TerrainBody(BaseModel):
+    south: float
+    west: float
+    north: float
+    east: float
+    n: int = 320
+
+@app.post("/coverage/terrain")
+def api_coverage_terrain(body: TerrainBody, user=Depends(require_auth)):
+    lc = _coverage_module()
+    return _coverage_call("el relieve", lc.terrain_grid, body.south, body.west, body.north, body.east, body.n)
+
 # Búsqueda del mejor sitio: tarea en segundo plano (en el plan gratis de Render puede tardar más de un minuto)
 class SearchBody(BaseModel):
     lat: float

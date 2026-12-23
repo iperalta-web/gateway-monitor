@@ -1376,6 +1376,54 @@ def orography(lat, lon, raw_params: dict | None, dist_km=None, targets: list | N
             "params": p, "items": items, "segundos": round(time.time() - t0, 1)}
 
 
+# ─── Relieve para la vista 3D ──────────────────────────────────────────────────
+
+TERRAIN_N = {"min": 32, "max": 512, "default": 320}   # puntos en el lado mayor de la malla
+TERRAIN_SPAN_KM = {"min": 0.3, "max": 90.0}
+
+
+def terrain_grid(south, west, north, east, n=None) -> dict:
+    """Cotas del terreno (m s.n.m., el mismo modelo de superficie del cálculo) en una malla regular en grados sobre la
+    caja, para dibujar el relieve en 3D. Por filas de norte a sur y columnas de oeste a este, cota = z_min + q * escala_m;
+    cada fila va como diferencias sucesivas de q (módulo 65536, uint16 little-endian), comprimida con zlib y en
+    base64, que comprime mejor que las cotas tal cual."""
+    try:
+        s, w, nn, e = (float(v) for v in (south, west, north, east))
+    except (TypeError, ValueError):
+        raise CoverageError("Caja del relieve inválida")
+    if not all(math.isfinite(v) for v in (s, w, nn, e)) or not (-85 <= s < nn <= 85 and -180 <= w < e <= 180):
+        raise CoverageError("Caja del relieve inválida")
+    h_km = (nn - s) * M_LAT / 1000
+    w_km = (e - w) * M_LAT * math.cos((s + nn) / 2 * RAD) / 1000
+    if max(h_km, w_km) > TERRAIN_SPAN_KM["max"] or min(h_km, w_km) < TERRAIN_SPAN_KM["min"]:
+        raise CoverageError(f"La caja del relieve debe medir entre {TERRAIN_SPAN_KM['min']:g} y "
+                            f"{TERRAIN_SPAN_KM['max']:g} km por lado")
+    try:
+        n = TERRAIN_N["default"] if n in (None, "") else int(n)
+    except (TypeError, ValueError):
+        raise CoverageError("Resolución del relieve inválida")
+    n = int(np.clip(n, TERRAIN_N["min"], TERRAIN_N["max"]))
+    nx, ny = (n, max(16, round(n * h_km / w_km))) if w_km >= h_km else (max(16, round(n * w_km / h_km)), n)
+    t0 = time.time()
+    dem = Dem(s, w, nn, e)
+    z = dem.sample(np.linspace(nn, s, ny)[:, None], np.linspace(w, e, nx)[None, :])
+    z_min, z_max = float(z.min()), float(z.max())
+    esc = max((z_max - z_min) / 65535.0, 0.1)
+    q = np.clip(np.round((z - z_min) / esc), 0, 65535).astype(np.int64)
+    dq = (np.diff(q, axis=1, prepend=0) & 0xFFFF).astype("<u2")
+    return {
+        "version": MODEL_VERSION,
+        "bounds": [[s, w], [nn, e]], "nx": nx, "ny": ny,
+        "z_min": z_min, "z_max": z_max, "escala_m": esc,
+        "alturas": base64.b64encode(zlib.compress(dq.tobytes(), 6)).decode(),
+        "codificacion": "por fila, diferencias sucesivas de q en uint16 little-endian (módulo 65536) + zlib + base64; "
+                        "cota = z_min + q * escala_m; filas de norte a sur, columnas de oeste a este",
+        "paso_m": {"x": round(w_km * 1000 / (nx - 1), 1), "y": round(h_km * 1000 / (ny - 1), 1)},
+        "dem": {"teselas": dem.tiles, "teselas_mar": dem.sea},
+        "segundos": round(time.time() - t0, 2),
+    }
+
+
 def options() -> dict:
     return {
         "defaults": DEFAULTS, "limits": LIMITS, "equipo": EQUIPMENT,
