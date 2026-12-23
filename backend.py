@@ -1236,6 +1236,7 @@ class ReportBody(BaseModel):
     search_map_jpeg: Optional[str] = None
     tech: str = "lora"
     caso: Optional[str] = None   # nombre del caso para las fichas del radio planning de Sigfox
+    view3d: Optional[dict] = None   # vista 3D: {overview, profiles: [...], imagen, exag} (JPEG en base64)
 
 @app.post("/coverage/report")
 def api_coverage_report(body: ReportBody, user=Depends(require_auth)):

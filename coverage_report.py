@@ -142,6 +142,73 @@ def _verdict_short(a: dict) -> str:
             else "Obstruido" if v.startswith("OBSTRUIDO") else v)
 
 
+# ─── Vista 3D (imágenes que dibuja el navegador con el mismo relieve del cálculo) ───────────
+
+IMG3D = {"sat": ("la imagen satelital", "imagen satelital de la vista 3D © Esri, Maxar, Earthstar Geographics"),
+         "map": ("el mapa de OpenStreetMap", ""),
+         "rel": ("el relieve coloreado por altura", "")}
+
+
+def _view3d(pl: dict) -> dict:
+    v = pl.get("view3d")
+    return v if isinstance(v, dict) else {}
+
+
+def _img3d(v: dict) -> tuple:
+    """(cómo se describe la imagen base, su crédito) según la que usó la vista 3D."""
+    k = v.get("imagen")
+    return IMG3D.get(k if isinstance(k, str) else "rel", IMG3D["rel"])
+
+
+def _exag(v: dict, key: str = "exag") -> str:
+    try:
+        return f"{float(v.get(key)):g}"
+    except (TypeError, ValueError):
+        return "1.5" if key == "exag" else "3"
+
+
+def view3d_section(B: "Blocks", pl: dict, site: str) -> None:
+    """Sección «Vista 3D del terreno» con la vista general, si el navegador la mandó. site: 'gateway' / 'estación'."""
+    v = _view3d(pl)
+    img = _image(v.get("overview"), "la vista 3D")
+    if not img:
+        return
+    base = _img3d(v)[0]
+    art = "la" if site == "estación" else "el"
+    B.h1("Vista 3D del terreno", new_page=True)
+    B.image(img, CW, f"Relieve Copernicus GLO-30 con {base} y la mancha de cobertura (exageración vertical {_exag(v)}×; "
+                     "la brújula marca el norte). Desde la antena salen las líneas de vista a cada perfil, en el color "
+                     "del veredicto: verde, libre; amarillo, Fresnel invadido; rojo, obstruida (punteadas donde las tapa "
+                     "el terreno). En amarillo, el corte del terreno; en café, el terreno que tapa la línea de vista.")
+    B.p(f"La vista usa el mismo modelo de terreno que el cálculo y curva la Tierra con k = 4/3 vista desde {art} "
+        f"{site}: una línea que choca con un cerro en la imagen es la misma obstrucción que muestra su perfil. La "
+        "exageración vertical solo ayuda a leer el relieve; las cotas y distancias reales están en las tablas.", "note")
+
+
+def view3d_profiles(B: "Blocks", pl: dict, items: list, caption, site: str) -> None:
+    """Los perfiles vistos de lado en 3D, de dos en dos, en el mismo orden que sus gráficas 2D."""
+    v = _view3d(pl)
+    imgs = v.get("profiles")
+    imgs = imgs[:len(items)] if isinstance(imgs, list) else []
+    cells = [(_image(imgs[i] if i < len(imgs) else None, "un perfil en 3D"), caption(a)) for i, a in enumerate(items)]
+    if not any(img for img, _ in cells):
+        return
+    art = "la" if site == "estación" else "el"
+    base = _img3d(v)[0]
+    B.h2("Los mismos perfiles en 3D")
+    B.p(f"Cada perfil visto de lado sobre {base}, sin la mancha de cobertura y con exageración vertical "
+        f"{_exag(v, 'exag_perfiles')}× para que se lea el relieve del trayecto; {art} {site} queda a la izquierda, como "
+        "en la gráfica. Línea de vista en el color del veredicto, corte del terreno en amarillo, terreno que tapa la "
+        "línea en café y la 1.ª zona de Fresnel en azul.", "note", keep=True)
+    B.grid(cells)
+
+
+def view3d_source(pl: dict) -> str:
+    """Crédito de la imagen satelital para el párrafo de fuentes (vacío si la vista 3D no la usó)."""
+    v = _view3d(pl)
+    return _img3d(v)[1] if v.get("overview") else ""
+
+
 # ─── Contenido ─────────────────────────────────────────────────────────────────
 
 class Blocks(list):
@@ -385,6 +452,8 @@ def _content(pl: dict, labels: dict) -> tuple[dict, Blocks]:
     if pr and not oro_items:
         alcance_por_rumbo()
 
+    view3d_section(B, pl, "gateway")
+
     # ── Sitios propuestos (búsqueda del mejor sitio cercano) ──
     if search:
         B.h1("Sitios propuestos", new_page=True)
@@ -467,12 +536,11 @@ def _content(pl: dict, labels: dict) -> tuple[dict, Blocks]:
                  "Cota máx. del trayecto (vs. sitio)", "Línea de vista", "Potencia prevista", "Antena p/ vista directa"],
                 orows, [1.0, 1.1, 0.75, 0.8, 1.05, 0.85, 0.8, 0.55],
                 align=[None, None, "c", "c", "c", None, "c", "c"])
-        cells = []
-        for i, a in enumerate(oro_items):
-            cells.append((_image(oro_profiles[i] if i < len(oro_profiles) else None, "un perfil del terreno"),
-                          f"{_olabel(a)} · {_n(a.get('distancia_km'), 2)} km al {RUMBO.get(a.get('rumbo'), '')} · "
-                          f"{_verdict_short(a).lower()} · {_n(a.get('rssi_previsto_dbm'))} dBm ({_sf(a.get('mejor_sf'))})"))
-        B.grid(cells)
+        def oro_cap(a):
+            return (f"{_olabel(a)} · {_n(a.get('distancia_km'), 2)} km al {RUMBO.get(a.get('rumbo'), '')} · "
+                    f"{_verdict_short(a).lower()} · {_n(a.get('rssi_previsto_dbm'))} dBm ({_sf(a.get('mejor_sf'))})")
+        B.grid([(_image(oro_profiles[i] if i < len(oro_profiles) else None, "un perfil del terreno"), oro_cap(a))
+                for i, a in enumerate(oro_items)])
         obs = []
         for a in oro_items:
             ob = a.get("obstaculo")
@@ -485,6 +553,7 @@ def _content(pl: dict, labels: dict) -> tuple[dict, Blocks]:
             else:
                 obs.append(f"**{_olabel(a)}:** trayecto despejado (libra el 60 % de la zona de Fresnel).")
         B.bullets(obs, "note")
+        view3d_profiles(B, pl, oro_items, oro_cap, "gateway")
         if pr:
             alcance_por_rumbo()
 
@@ -609,9 +678,10 @@ def _content(pl: dict, labels: dict) -> tuple[dict, Blocks]:
         tech.append(("Búsqueda", f"{search.get('candidatos_evaluados')} puntos evaluados · malla de "
                                  f"{search.get('malla_m')} m · {_n(search.get('segundos'))} s"))
     B.kv(tech)
+    src3d = view3d_source(pl)
     B.p("Fuentes: terreno Copernicus DEM GLO-30 (© DLR / Airbus, distribuido por la ESA); mapa base y calles © "
-        "OpenStreetMap contributors. Es una predicción: valídala con mediciones reales antes de comprometer cobertura "
-        "con un cliente.", "note")
+        "OpenStreetMap contributors" + (f"; {src3d}" if src3d else "") + ". Es una predicción: valídala con "
+        "mediciones reales antes de comprometer cobertura con un cliente.", "note")
     return meta, B
 
 

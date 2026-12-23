@@ -2710,14 +2710,25 @@ async function covProfilePng(a) {   // perfil del enlace como PNG nítido (4x) p
   return cv.toDataURL('image/png').split(',')[1];
 }
 
-async function covReportFile(fmt) {
+// Vista 3D para el reporte; si falla (sin WebGL, sin red para la librería…) el reporte sale sin ella y se dice por qué
+async function covReport3D(ctx, stage) {
+  stage('vista 3D del terreno');
+  try { return {v3: await t3ReportImages(ctx, what => stage(`vista 3D: cargando ${what}`))}; }
+  catch(e) { return {v3: null, err: e.message}; }
+}
+
+async function covReportFile(fmt, stage) {
+  stage = stage || (() => {});
   const res = cov.result, search = covSearchFor(res);
   const oro = await runProfiles(false);   // perfiles vigentes para este sitio y esta búsqueda
+  stage('mapa');
   const snap = await covSnapshot(res, cov.links, search, oro && oro.data);
   const ssnap = search ? await covSearchSnapshot(search).catch(() => null) : null;
   const profiles = [], oroProfiles = [];
   for (const a of cov.links) profiles.push(await covProfilePng(a).catch(() => null));
   if (oro) for (const a of oro.data.items) oroProfiles.push(await covProfilePng(a).catch(() => null));
+  const v3 = await covReport3D(covCtx3D(res), stage);
+  stage('armando el documento');
   const gw = cov.gwId ? (window._gwMap || {})[cov.gwId] : null;
   const info = (gw && gw.site) || {};
   const body = {
@@ -2730,6 +2741,7 @@ async function covReportFile(fmt) {
     orography: oro ? Object.assign({}, oro.data, {items: oro.data.items.map(a => Object.assign({}, a, {perfil: undefined}))}) : null,
     orography_profiles: oroProfiles,
     search_map_jpeg: ssnap ? ssnap.url.split(',')[1] : null,
+    view3d: v3.v3,
   };
   const r = await fetch(API + '/coverage/report', {method: 'POST', headers: authHeaders(), body: JSON.stringify(body)});
   if (r.status === 401) { doLogout(); throw new Error('La sesión expiró'); }
@@ -2739,22 +2751,31 @@ async function covReportFile(fmt) {
   }
   const cd = r.headers.get('Content-Disposition') || '';
   const m = cd.match(/filename\*=UTF-8''([^;]+)/i) || cd.match(/filename="([^"]+)"/i);
-  return {blob: await r.blob(), filename: m ? decodeURIComponent(m[1]) : `Reporte_cobertura.${fmt}`, basemap: snap.basemap};
+  return {blob: await r.blob(), filename: m ? decodeURIComponent(m[1]) : `Reporte_cobertura.${fmt}`, basemap: snap.basemap,
+          err3d: v3.err};
+}
+
+// Mensaje final del reporte: descargado, y qué le faltó (mapa base o vista 3D)
+function covReportDone(f) {
+  const falta = [!f.basemap && 'sin mapa base (no se pudieron cargar las teselas de OpenStreetMap)',
+                 f.err3d && 'sin la vista 3D (' + f.err3d + ')'].filter(Boolean);
+  return [(falta.length ? 'Reporte descargado ' + esc(falta.join(' y ')) + ': ' : '✅ Reporte descargado: ') + esc(f.filename),
+          falta.length > 0];
 }
 
 async function covReport(fmt) {
   if (!cov.result) { covMsg('Primero calcula una cobertura.', true); return; }
   if (cov.reporting) return;
   cov.reporting = true;
-  covMsg(`⏳ Generando el reporte ejecutivo en ${fmt === 'pdf' ? 'PDF' : 'Word'} con el mapa…`);
+  const F = fmt === 'pdf' ? 'PDF' : 'Word';
+  covMsg(`⏳ Generando el reporte ejecutivo en ${F}…`);
   try {
-    const f = await covReportFile(fmt);
+    const f = await covReportFile(fmt, t => covMsg(`⏳ Generando el reporte ejecutivo en ${F}: ${esc(t)}…`));
     const a = document.createElement('a');
     a.href = URL.createObjectURL(f.blob); a.download = f.filename;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 30000);
-    covMsg(f.basemap ? `✅ Reporte descargado: ${esc(f.filename)}`
-      : `Reporte descargado sin mapa base (no se pudieron cargar las teselas de OpenStreetMap): ${esc(f.filename)}`, !f.basemap);
+    covMsg(...covReportDone(f));
   } catch(e) {
     covMsg('❌ No se pudo generar el reporte: ' + esc(e.message), true);
   } finally {
@@ -2762,13 +2783,17 @@ async function covReport(fmt) {
   }
 }
 
-// Vista 3D de la cobertura LoRa calculada: relieve, mancha, perfiles y enlaces analizados
-async function covOpen3D() {
-  const res = cov.result;
-  if (!res) { covMsg('Primero calcula una cobertura.', true); return; }
+// Vista 3D de la cobertura LoRa calculada: relieve, mancha, perfiles y enlaces analizados (también para el reporte)
+function covCtx3D(res) {
   const gw = cov.gwId ? (window._gwMap || {})[cov.gwId] : null;
-  t3Open({
-    res, title: gw ? (gw.name || gw.gateway_id) : 'Sitio de cálculo',
+  return {
+    res, title: gw ? (gw.name || gw.gateway_id) : 'Sitio de cálculo', site: {el: 'el gateway', del: 'del gateway'},
+    legendHead: 'Cobertura LoRaWAN y perfiles',
+    tierLabel: t => `${t.name} · ${t.sf_label}`,
+    itemTag: a => `${a.rssi_previsto_dbm} dBm`,
+    itemDetail: a => `${a.distancia_km} km · ${a.rssi_previsto_dbm} dBm previstos · ` +
+      (a.mejor_sf ? 'SF' + a.mejor_sf + (a.mejor_dr ? ' (' + esc(a.mejor_dr) + ')' : '') : 'sin cobertura'),
+    obstacleText: covObstacleText,
     profiles: runProfiles(false).then(o => o ? o.data.items : []),
     links: cov.links.filter(a => map.distance([a.gateway.lat, a.gateway.lon], [res.site.lat, res.site.lon]) < 5),
     search: covSearchFor(res), gateways: covGateways(),
@@ -2783,7 +2808,12 @@ async function covOpen3D() {
       }
       return a;
     },
-  });
+  };
+}
+
+function covOpen3D() {
+  if (!cov.result) { covMsg('Primero calcula una cobertura.', true); return; }
+  t3Open(covCtx3D(cov.result));
 }
 
 // ── Vista 3D del terreno ──────────────────────────────────────────────────────
@@ -2791,7 +2821,9 @@ async function covOpen3D() {
 // cálculo (/coverage/terrain) y la Tierra se curva con k = 4/3 vista desde el gateway: así una recta desde la antena
 // despeja o choca con el terreno igual que en los perfiles. Coordenadas locales en metros desde el sitio: x = este,
 // z = sur, y = cota − cota del sitio − caída por curvatura; la exageración vertical escala todo el grupo `world`.
-// ctx: {res, title, profiles (promesa de perfiles), links, search, gateways, analyzeLink(lat, lon)}
+// ctx (LoRa: covCtx3D; Sigfox: sfxCtx3D): {res, title, site: {el, del} (el gateway / la estación), legendHead,
+// tierLabel(t), itemTag(a), itemDetail(a) (HTML), obstacleText(a), profiles (promesa de perfiles), links, search,
+// gateways, analyzeLink(lat, lon)}. La misma escena se dibuja fuera de pantalla para el reporte (t3ReportImages).
 const T3_M = 6371000 * Math.PI / 180, T3_KRE = 4 / 3 * 6371000;
 const T3_IMG = {
   sat: {url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
@@ -2800,7 +2832,7 @@ const T3_IMG = {
   rel: {name: 'el relieve', attr: ''},
 };
 const T3_PREFS = {img: 'sat', cov: true, covAlpha: 0.5, exag: 1.5, curtain: true, fresnel: true, labels: true, others: true};
-const t3 = {lib: null, s: null};
+const t3 = {lib: null, s: null, terr: null, tileCache: []};   // terr y tileCache: lo último descargado, para no repetirlo
 
 function t3Prefs() {
   let p = {}; try { p = JSON.parse(localStorage.getItem('gw_t3_prefs') || '{}'); } catch(e) {}
@@ -2866,11 +2898,40 @@ function t3Box(S, ext) {
   return {s, w, n, e, wm: (e - w) * T3_M * cl, hm: (n - s) * T3_M};
 }
 
-async function t3Open(ctx) {
-  t3Close();
-  const S = {ctx, P: t3Prefs(), lat0: ctx.res.site.lat, lon0: ctx.res.site.lon, zRef: ctx.res.site.elev_msnm,
+function t3NewState(ctx, P) {
+  const S = {ctx, P, lat0: ctx.res.site.lat, lon0: ctx.res.site.lon, zRef: ctx.res.site.elev_msnm,
              lineMats: [], labels: [], tiles: {}, items: [], sel: null};
   S.cos0 = Math.cos(S.lat0 * Math.PI / 180);
+  return S;
+}
+
+// Datos de la escena: mancha de cobertura, perfiles y enlaces, caja del relieve, sus cotas y la librería 3D
+async function t3Prepare(S) {
+  const ctx = S.ctx;
+  const img = await covLoadImg('data:image/png;base64,' + ctx.res.image.png_base64, false);
+  S.covImg = img; S.covPx = covCoverageExtent(img, ctx.res.image.bounds); S.covBounds = ctx.res.image.bounds;
+  const profiles = await ctx.profiles;
+  S.items = [...(profiles || []), ...(ctx.links || []).map((a, i) =>
+    Object.assign({}, a, {clave: 'D' + (i + 1), etiqueta: 'Punto ' + (i + 1), tipo: 'enlace'}))];
+  S.box = t3Box(S, S.covPx.bounds);
+  S.span = Math.max(S.box.wm, S.box.hm);
+  const n = Math.round(Math.min(400, Math.max(160, S.span / 30)));
+  [S.L, S.T] = await Promise.all([t3Lib(), t3Terrain(S.box, n)]);
+}
+
+// Cotas del relieve; la última caja queda guardada, así la vista y el reporte del mismo sitio la piden una sola vez
+async function t3Terrain(b, n) {
+  const key = [b.s, b.w, b.n, b.e].map(v => v.toFixed(6)).join(',') + '|' + n;
+  if (t3.terr && t3.terr.key === key) return t3.terr.T;
+  const T = await covPost('/coverage/terrain', {south: b.s, west: b.w, north: b.n, east: b.e, n});
+  T.z = await t3Heights(T);
+  t3.terr = {key, T};
+  return T;
+}
+
+async function t3Open(ctx) {
+  t3Close();
+  const S = t3NewState(ctx, t3Prefs());
   t3.s = S;
   document.getElementById('t3d').classList.add('open');
   document.getElementById('t3d-t1').textContent = '🏔 Vista 3D · ' + ctx.title;
@@ -2882,21 +2943,8 @@ async function t3Open(ctx) {
   busy.style.display = 'flex';
   busy.innerHTML = '⏳ Preparando la vista 3D: relieve, perfiles y librería 3D…';
   try {
-    const img = await covLoadImg('data:image/png;base64,' + ctx.res.image.png_base64, false);
-    S.covImg = img; S.covPx = covCoverageExtent(img, ctx.res.image.bounds); S.covBounds = ctx.res.image.bounds;
-    const profiles = await ctx.profiles;
+    await t3Prepare(S);
     if (t3.s !== S) return;
-    S.items = [...(profiles || []), ...(ctx.links || []).map((a, i) =>
-      Object.assign({}, a, {clave: 'D' + (i + 1), etiqueta: 'Punto ' + (i + 1), tipo: 'enlace'}))];
-    S.box = t3Box(S, S.covPx.bounds);
-    S.span = Math.max(S.box.wm, S.box.hm);
-    const n = Math.round(Math.min(400, Math.max(160, S.span / 30)));
-    const [L, T] = await Promise.all([t3Lib(), covPost('/coverage/terrain', {south: S.box.s, west: S.box.w, north: S.box.n,
-                                                                              east: S.box.e, n})]);
-    if (t3.s !== S) return;
-    T.z = await t3Heights(T);
-    if (t3.s !== S) return;
-    S.L = L; S.T = T;
     t3Build(S);
     busy.style.display = 'none';
     t3SetImage(S.P.img);
@@ -2911,7 +2959,14 @@ function t3Close() {
   document.getElementById('t3d-pop').style.display = 'none';
   const S = t3.s;
   if (!S) return;
-  t3.s = null; S.dead = true;
+  t3.s = null;
+  t3Dispose(S);
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && t3.s) t3Close(); });
+
+// Libera la GPU y el DOM de una escena (la de la pantalla o la del reporte)
+function t3Dispose(S) {
+  S.dead = true;
   if (S.raf) cancelAnimationFrame(S.raf);
   if (S.ro) S.ro.disconnect();
   if (S.ctl) S.ctl.dispose();
@@ -2922,7 +2977,6 @@ function t3Close() {
   if (S.renderer) { S.renderer.dispose(); S.renderer.forceContextLoss(); S.renderer.domElement.remove(); }
   if (S.labelR) S.labelR.domElement.remove();
 }
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && t3.s) t3Close(); });
 
 function t3Status(S, txt, warn) {
   const el = document.getElementById('t3d-status');
@@ -2930,10 +2984,11 @@ function t3Status(S, txt, warn) {
   el.style.color = warn ? '#ff7b72' : '#f0c040';
 }
 
-function t3Attr(S) {
+function t3AttrText(S) {
   const a = T3_IMG[S.shownImg || 'rel'].attr;
-  document.getElementById('t3d-attr').textContent = 'Relieve: Copernicus GLO-30' + (a ? ' · ' + a : '');
+  return 'Relieve: Copernicus GLO-30' + (a ? ' · ' + a : '');
 }
+function t3Attr(S) { if (!S.offscreen) document.getElementById('t3d-attr').textContent = t3AttrText(S); }
 
 // Malla del terreno (uv: Mercator, para las teselas) y la misma malla con uv en grados para la mancha de cobertura
 function t3TerrainGeo(S) {
@@ -3060,6 +3115,16 @@ function t3SetBase(S, cv, kind) {
   t3Invalidate(S);
 }
 
+// Teselas de la caja del relieve; las completas se guardan (las dos últimas), así la vista y el reporte no las repiten
+function t3TileKey(S, kind) { return kind + '|' + S.T.bounds.flat().map(v => v.toFixed(6)).join(','); }
+async function t3Tiles(S, kind, onProgress) {
+  const key = t3TileKey(S, kind), hit = t3.tileCache.find(c => c.key === key);
+  if (hit) return hit.r;
+  const r = await t3TileCanvas(S, T3_IMG[kind].url, onProgress);
+  if (r.ok === r.total) t3.tileCache = [{key, r}, ...t3.tileCache.filter(c => c.key !== key)].slice(0, 2);
+  return r;
+}
+
 async function t3SetImage(kind) {
   const S = t3.s;
   if (!S || !S.terrain) return;
@@ -3067,11 +3132,12 @@ async function t3SetImage(kind) {
   t3Side(S);
   const tok = S.imgTok = (S.imgTok || 0) + 1;
   if (kind === 'rel') { t3SetBase(S, S.relief, 'rel'); t3Status(S, ''); return; }
-  if (S.tiles[kind]) { t3SetBase(S, S.tiles[kind], kind); t3Status(S, ''); return; }
+  const hit = S.tiles[kind] || (t3.tileCache.find(c => c.key === t3TileKey(S, kind)) || {r: {}}).r.cv;
+  if (hit) { S.tiles[kind] = hit; t3SetBase(S, hit, kind); t3Status(S, ''); return; }
   if (S.shownImg !== 'rel') t3SetBase(S, S.relief, 'rel');   // mientras llegan las teselas
   const what = T3_IMG[kind].name;
   t3Status(S, `⏳ Cargando ${what}…`);
-  const r = await t3TileCanvas(S, T3_IMG[kind].url, (d, n) => {
+  const r = await t3Tiles(S, kind, (d, n) => {
     if (t3.s === S && S.imgTok === tok) t3Status(S, `⏳ Cargando ${what}: ${d} de ${n} teselas`);
   });
   if (t3.s !== S || S.imgTok !== tok) return;
@@ -3081,26 +3147,20 @@ async function t3SetImage(kind) {
   t3Status(S, r.ok < r.total ? `Faltaron ${r.total - r.ok} de ${r.total} teselas de ${what}.` : '', r.ok < r.total);
 }
 
-function t3Build(S) {
-  const {THREE, OrbitControls, CSS2DRenderer} = S.L, view = document.getElementById('t3d-view');
-  S.view = view; S.W = Math.max(1, view.clientWidth); S.H = Math.max(1, view.clientHeight);
+// Escena de W × H: relieve, paredes, mancha de cobertura, luces y cámara. Sin interfaz: t3Build le agrega la de la
+// pantalla; el reporte la usa tal cual (S.offscreen, lienzo fuera del documento).
+function t3Scene(S, W, H) {
+  const {THREE} = S.L;
+  S.W = W; S.H = H;
   let renderer;
   try { renderer = new THREE.WebGLRenderer({antialias: true, alpha: true}); }
   catch(e) { throw new Error('Este navegador no tiene WebGL activo y la vista 3D lo necesita.'); }
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-  renderer.setSize(S.W, S.H);
+  renderer.setPixelRatio(S.offscreen ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(W, H, !S.offscreen);
   renderer.setClearColor(0x000000, 0);
-  view.appendChild(renderer.domElement);
-  const labelR = new CSS2DRenderer();
-  labelR.setSize(S.W, S.H);
-  labelR.domElement.className = 't3d-labels';
-  view.appendChild(labelR.domElement);
   const scene = new THREE.Scene();
   scene.fog = new THREE.Fog(0x2b4058, 1e6, 2e6);   // la distancia se ajusta en cada cuadro
-  const cam = new THREE.PerspectiveCamera(45, S.W / S.H, 1, 1e6);
-  const ctl = new OrbitControls(cam, renderer.domElement);
-  Object.assign(ctl, {enableDamping: true, dampingFactor: 0.12, screenSpacePanning: false, maxPolarAngle: Math.PI * 0.495,
-                      minDistance: 15, maxDistance: S.span * 4, zoomToCursor: true});
+  const cam = new THREE.PerspectiveCamera(45, W / H, 1, 1e6);
   S.amb = new THREE.AmbientLight(0xffffff, 2.3);
   S.sun = new THREE.DirectionalLight(0xffffff, 1.0);
   S.sun.position.set(-1, 1.3, -0.8);   // luz del noroeste, como un sombreado de relieve clásico
@@ -3108,7 +3168,7 @@ function t3Build(S) {
   S.world = new THREE.Group();
   S.world.scale.y = S.P.exag;
   scene.add(S.world);
-  Object.assign(S, {renderer, labelR, scene, cam, ctl, compass: document.getElementById('t3d-ndl')});
+  Object.assign(S, {renderer, scene, cam, tgt: new THREE.Vector3()});
   const {g, gc} = t3TerrainGeo(S);
   S.terrain = new THREE.Mesh(g, new THREE.MeshLambertMaterial({color: 0xffffff}));
   S.world.add(S.terrain);
@@ -3125,6 +3185,22 @@ function t3Build(S) {
   S.world.add(S.covMesh);
   S.relief = t3ReliefCanvas(S);
   t3SetBase(S, S.relief, 'rel');
+}
+
+function t3Build(S) {
+  const {OrbitControls, CSS2DRenderer} = S.L, view = document.getElementById('t3d-view');
+  S.view = view;
+  t3Scene(S, Math.max(1, view.clientWidth), Math.max(1, view.clientHeight));
+  const renderer = S.renderer;
+  view.appendChild(renderer.domElement);
+  const labelR = new CSS2DRenderer();
+  labelR.setSize(S.W, S.H);
+  labelR.domElement.className = 't3d-labels';
+  view.appendChild(labelR.domElement);
+  const ctl = new OrbitControls(S.cam, renderer.domElement);
+  Object.assign(ctl, {enableDamping: true, dampingFactor: 0.12, screenSpacePanning: false, maxPolarAngle: Math.PI * 0.495,
+                      minDistance: 15, maxDistance: S.span * 4, zoomToCursor: true});
+  Object.assign(S, {labelR, ctl, tgt: ctl.target, compass: document.getElementById('t3d-ndl')});
   ctl.addEventListener('change', () => t3Invalidate(S));
   ctl.addEventListener('start', () => { S.anim = null; t3Pop(S, null); });
   renderer.domElement.addEventListener('pointerdown', e => { S.down = [e.clientX, e.clientY, e.button]; });
@@ -3139,20 +3215,25 @@ function t3Build(S) {
   t3Home(S, true);
 }
 
+function t3Size(S, W, H) {
+  S.W = W; S.H = H;
+  S.renderer.setSize(W, H, !S.offscreen);
+  if (S.labelR) S.labelR.setSize(W, H);
+  S.cam.aspect = W / H; S.cam.updateProjectionMatrix();
+  S.lineMats.forEach(m => m.resolution.set(W, H));
+}
+
 function t3Resize(S) {
   if (S.dead) return;
   const W = Math.max(1, S.view.clientWidth), H = Math.max(1, S.view.clientHeight);
   if (W === S.W && H === S.H) return;
-  S.W = W; S.H = H;
-  S.renderer.setSize(W, H); S.labelR.setSize(W, H);
-  S.cam.aspect = W / H; S.cam.updateProjectionMatrix();
-  S.lineMats.forEach(m => m.resolution.set(W, H));
+  t3Size(S, W, H);
   t3Invalidate(S);
 }
 
 // Dibuja solo cuando algo cambia (cámara, capas, animación): no gasta GPU con la vista quieta
 function t3Invalidate(S) {
-  if (!S || S.raf || S.dead || !S.renderer) return;
+  if (!S || S.raf || S.dead || !S.renderer || S.offscreen) return;
   S.raf = requestAnimationFrame(now => {
     S.raf = 0;
     if (S.dead) return;
@@ -3171,16 +3252,22 @@ function t3Invalidate(S) {
 }
 
 function t3Render(S) {
-  const d = S.cam.position.distanceTo(S.ctl.target);
+  const d = S.cam.position.distanceTo(S.tgt);
   S.cam.near = Math.max(0.5, d / 1000);
   S.cam.far = d * 30 + S.span * 8;
   S.cam.updateProjectionMatrix();
   S.scene.fog.near = d * 1.5 + S.span * 0.5;
   S.scene.fog.far = d * 5 + S.span * 2.5;
   S.renderer.render(S.scene, S.cam);
-  S.labelR.render(S.scene, S.cam);
-  S.compass.style.transform = `rotate(${S.ctl.getAzimuthalAngle()}rad)`;
+  if (S.labelR) S.labelR.render(S.scene, S.cam);
+  if (S.compass) S.compass.style.transform = `rotate(${t3Azimuth(S)}rad)`;
 }
+
+// Rumbo de la cámara como el de OrbitControls: 0 con la cámara al sur del centro (mirando al norte), positivo al este
+function t3Azimuth(S) { const p = S.cam.position; return Math.atan2(p.x - S.tgt.x, p.z - S.tgt.z); }
+
+// Cámara fija (sin controles): la del reporte
+function t3SetPose(S, {pos, tgt}) { S.cam.position.copy(pos); S.tgt.copy(tgt); S.cam.lookAt(S.tgt); }
 
 function t3FlyTo(S, pos, target, ms) {
   S.anim = {p0: S.cam.position.clone(), t0: S.ctl.target.clone(), p1: pos, t1: target, start: performance.now(), ms: ms || 800};
@@ -3188,13 +3275,18 @@ function t3FlyTo(S, pos, target, ms) {
 }
 
 // Vista inicial: todo el relieve desde el sur-suroeste, a unos 35° sobre el horizonte
-function t3Home(S, instant) {
-  if (!S || !S.cam) return;
+function t3HomePose(S) {
   const {THREE} = S.L, b = S.box, E = S.P.exag, la = (b.s + b.n) / 2, lo = (b.w + b.e) / 2;
   const [cx, cz] = t3XZ(S, la, lo), cy = t3GroundY(S, la, lo) * E;
   const dist = Math.max(S.span * 0.8, t3FitDist(S, S.span * 0.95)), el = 0.62, az = -0.35;
-  const pos = new THREE.Vector3(cx + dist * Math.cos(el) * Math.sin(az), cy + dist * Math.sin(el), cz + dist * Math.cos(el) * Math.cos(az));
-  const tgt = new THREE.Vector3(cx, cy, cz);
+  return {pos: new THREE.Vector3(cx + dist * Math.cos(el) * Math.sin(az), cy + dist * Math.sin(el),
+                                 cz + dist * Math.cos(el) * Math.cos(az)),
+          tgt: new THREE.Vector3(cx, cy, cz)};
+}
+
+function t3Home(S, instant) {
+  if (!S || !S.cam) return;
+  const {pos, tgt} = t3HomePose(S);
   if (!instant) { t3FlyTo(S, pos, tgt); return; }
   S.cam.position.copy(pos); S.ctl.target.copy(tgt); S.ctl.update();
   t3Invalidate(S);
@@ -3206,7 +3298,7 @@ function t3Line(S, parent, pts, color, width, o) {
   const geo = new LineGeometry();
   geo.setPositions(pts.flat());
   const see = o.depthTest !== false;
-  const mat = new LineMaterial({color: new THREE.Color(color), linewidth: width, transparent: o.opacity != null,
+  const mat = new LineMaterial({color: new THREE.Color(color), linewidth: width * (S.lineK || 1), transparent: o.opacity != null,
                                 opacity: o.opacity != null ? o.opacity : 1, depthTest: see, depthWrite: see,
                                 dashed: !!o.dash, dashSize: o.dash || 1, gapSize: (o.dash || 1) * 0.8});
   mat.resolution.set(S.W, S.H);
@@ -3245,7 +3337,8 @@ function t3DropOverlays(S) {
   S.over = null; S.lineMats = []; S.labels = [];
 }
 
-// Gateway, otros gateways del monitor y, por perfil: línea de vista, corte del terreno, cortina y zona de Fresnel
+// Gateway, otros gateways del monitor y, por perfil: línea de vista, corte del terreno, cortina y zona de Fresnel.
+// S.only: solo ese perfil (las imágenes del reporte, un perfil por imagen).
 function t3Overlays(S) {
   const {THREE} = S.L, P = S.P, site = S.ctx.res.site;
   t3DropOverlays(S);
@@ -3254,7 +3347,7 @@ function t3Overlays(S) {
   t3Line(S, g, [[0, t3GroundY(S, S.lat0, S.lon0) - 4, 0], [0, site.h_gw_m, 0]], '#ffffff', 3);
   t3Label(S, g, [0, site.h_gw_m, 0], {pin: '📡', color: '#a371f7', size: 28, tag: S.ctx.title, main: true,
     tip: `${S.ctx.title}: terreno ${site.elev_msnm} m s.n.m. + antena ${site.h_gw_m} m`});
-  if (P.others) (S.ctx.gateways || []).forEach(gw => {
+  if (P.others && !S.only) (S.ctx.gateways || []).forEach(gw => {
     const la = +gw.latitude, lo = +gw.longitude;
     if (!t3Inside(S, la, lo) || map.distance([la, lo], [S.lat0, S.lon0]) < 30) return;
     const [x, z] = t3XZ(S, la, lo), y0 = t3GroundY(S, la, lo);
@@ -3262,7 +3355,7 @@ function t3Overlays(S) {
     t3Label(S, g, [x, y0 + 15, z], {pin: '▲', color: '#30363d', size: 16, tag: gw.name || gw.gateway_id,
       tip: 'Gateway del monitor: ' + (gw.name || gw.gateway_id)});
   });
-  S.items.forEach(a => t3Item(S, g, a));
+  S.items.forEach(a => { if (!S.only || a.clave === S.only) t3Item(S, g, a); });
   t3Invalidate(S);
 }
 
@@ -3293,10 +3386,10 @@ function t3Item(S, g, a) {
   if (a.obstaculo) {
     const o = a.obstaculo, [x, z] = t3XZ(S, o.lat, o.lon);
     t3Label(S, g, [x, o.cota_terreno_msnm - S.zRef - t3Drop(x, z), z], {pin: '', color: '#f85149', size: 11, obstacle: true,
-      tip: `Obstáculo dominante del perfil ${a.clave}: cota ${o.cota_terreno_msnm} m, a ${(o.dist_desde_gateway_m / 1000).toFixed(2)} km del gateway`});
+      tip: `Obstáculo dominante del perfil ${a.clave}: cota ${o.cota_terreno_msnm} m, a ${(o.dist_desde_gateway_m / 1000).toFixed(2)} km ${S.ctx.site.del}`});
   }
   t3Label(S, g, [xt, yB, zt], {pin: a.clave, color: t3PinColor(a), sel,
-    tag: `${a.etiqueta} · ${a.distancia_km} km · ${a.rssi_previsto_dbm} dBm`,
+    tag: `${a.etiqueta} · ${a.distancia_km} km · ${S.ctx.itemTag(a)}`,
     tip: `${a.etiqueta}: ${a.veredicto}. Clic para verlo de lado.`, onclick: () => t3Select(a.clave, true)});
 }
 
@@ -3326,7 +3419,7 @@ function t3FitDist(S, ancho) {
 
 // Primera zona de Fresnel alrededor de la línea de vista (radio √(λ·d1·d2/D)), como un tubo translúcido
 function t3Fresnel(S, a, xt, zt, yA, yB, D) {
-  const {THREE} = S.L, lam = 299.792458 / ((a.params && a.params.freq_mhz) || 915);
+  const {THREE} = S.L, lam = 299.792458 / ((a.params && a.params.freq_mhz) || S.ctx.res.params.freq_mhz || 915);
   const NS = 80, NR = 18, len = Math.hypot(xt, zt) || 1, ux = -zt / len, uz = xt / len;
   const pos = new Float32Array((NS + 1) * NR * 3), idx = [];
   for (let i = 0, k = 0; i <= NS; i++) {
@@ -3359,27 +3452,35 @@ function t3Select(clave, fly) {
   if (fly) t3FramePath(S);
 }
 
-// Encuadra el perfil elegido visto de lado (desde el lado donde ya está la cámara), o se acerca a su obstáculo
-function t3FramePath(S, toObstacle) {
-  const a = S && S.items.find(x => x.clave === S.sel);
-  if (!a) return;
+// Perfil visto de lado, a media altura entre el terreno y la línea de vista y casi de canto, para leerlo como el
+// perfil 2D; o de cerca, en su obstáculo. o: {obstacle, from (se queda del lado de esa posición; sin ella, el gateway
+// queda a la izquierda, como en la gráfica 2D), el (elevación de la cámara, rad), ancho (fracción del trayecto en cuadro)}
+function t3PathPose(S, a, o) {
+  o = o || {};
   const {THREE} = S.L, E = S.P.exag, [xt, zt] = t3XZ(S, a.dispositivo.lat, a.dispositivo.lon), len = Math.hypot(xt, zt) || 1;
   const yA = a.gateway.elev_msnm + a.gateway.h_m - S.zRef;
   const yB = a.dispositivo.elev_msnm + a.dispositivo.h_m - S.zRef - t3Drop(xt, zt);
-  let cx = xt / 2, cz = zt / 2, dist = Math.max(500, t3FitDist(S, len * 1.2)), yl = (yA + yB) / 2;
-  if (toObstacle && a.obstaculo) {
+  let cx = xt / 2, cz = zt / 2, dist = Math.max(500, t3FitDist(S, len * (o.ancho || 1.2))), yl = (yA + yB) / 2;
+  if (o.obstacle && a.obstaculo) {
     [cx, cz] = t3XZ(S, a.obstaculo.lat, a.obstaculo.lon);
     dist = Math.max(250, t3FitDist(S, Math.max(500, len * 0.3)));
     yl = yA + (yB - yA) * Math.min(1, Math.hypot(cx, cz) / len);
   }
-  // a media altura entre el terreno y la línea de vista, casi de canto para leerlo como el perfil 2D
   const cy = (t3GroundY(S, ...t3LatLon(S, cx, cz)) + yl) / 2 * E;
   let nx = -zt / len, nz = xt / len;
-  const c = S.cam.position;
-  if ((c.x - cx) * nx + (c.z - cz) * nz < 0) { nx = -nx; nz = -nz; }
-  const el = 0.2;
-  t3FlyTo(S, new THREE.Vector3(cx + nx * dist * Math.cos(el), cy + dist * Math.sin(el), cz + nz * dist * Math.cos(el)),
-          new THREE.Vector3(cx, cy, cz));
+  const c = o.from;
+  if (c && (c.x - cx) * nx + (c.z - cz) * nz < 0) { nx = -nx; nz = -nz; }
+  const el = o.el || 0.2;
+  return {pos: new THREE.Vector3(cx + nx * dist * Math.cos(el), cy + dist * Math.sin(el), cz + nz * dist * Math.cos(el)),
+          tgt: new THREE.Vector3(cx, cy, cz)};
+}
+
+// Encuadra el perfil elegido visto de lado (desde el lado donde ya está la cámara), o se acerca a su obstáculo
+function t3FramePath(S, toObstacle) {
+  const a = S && S.items.find(x => x.clave === S.sel);
+  if (!a) return;
+  const {pos, tgt} = t3PathPose(S, a, {obstacle: toObstacle, from: S.cam.position});
+  t3FlyTo(S, pos, tgt);
 }
 
 // Cámara junto a la antena, mirando al punto del perfil: lo que "ve" el gateway
@@ -3452,10 +3553,10 @@ function t3Pop(S, p) {
   box.innerHTML = `
     <div style="display:flex;justify-content:space-between;gap:8px"><b>📍 ${p.lat.toFixed(5)}, ${p.lon.toFixed(5)}</b>
       <a href="#" onclick="t3Pop(t3.s, null);return false" style="color:#8b949e;text-decoration:none">✕</a></div>
-    <div class="cov-note">Terreno ${Math.round(z)} m s.n.m. · a ${dkm.toFixed(2)} km del gateway</div>
-    <div class="cov-note">Cobertura prevista: ${t ? `<span class="cov-sw" style="background:${t.color}"></span>${esc(t.name)} · ${esc(t.sf_label)}` : 'sin cobertura'}</div>
+    <div class="cov-note">Terreno ${Math.round(z)} m s.n.m. · a ${dkm.toFixed(2)} km ${S.ctx.site.del}</div>
+    <div class="cov-note">Cobertura prevista: ${t ? `<span class="cov-sw" style="background:${t.color}"></span>${esc(S.ctx.tierLabel(t))}` : 'sin cobertura'}</div>
     ${S.ctx.analyzeLink && dkm >= 0.03 ? `<button class="btn-sm" style="width:100%;margin-top:8px;border-color:#6e40c9;color:#d2a8ff"
-      onclick="t3AnalyzeAt(${p.lat}, ${p.lon}, this)">📡 Línea de vista desde el gateway</button>` : ''}`;
+      onclick="t3AnalyzeAt(${p.lat}, ${p.lon}, this)">📡 Línea de vista desde ${S.ctx.site.el}</button>` : ''}`;
   box.style.display = 'block';
   box.style.left = Math.min(Math.max(8, p.x + 12), S.W - box.offsetWidth - 8) + 'px';
   box.style.top = Math.min(Math.max(8, p.y + 12), S.H - box.offsetHeight - 8) + 'px';
@@ -3488,17 +3589,16 @@ function t3Side(S) {
       <span class="cov-pin" style="background:${t3PinColor(x)};width:20px;height:20px;font-size:10px;flex:none">${esc(x.clave)}</span>
       <div style="min-width:0;flex:1"><div class="t3d-ih">${esc(x.etiqueta)}</div>
         <div class="t3d-is">${x.distancia_km} km ${esc(x.rumbo || (Math.round(x.rumbo_deg) + '°'))} ·
-          <span style="color:${covVerdictColor(x)}">${short(x)}</span> · ${x.rssi_previsto_dbm} dBm</div></div>
+          <span style="color:${covVerdictColor(x)}">${short(x)}</span> · ${esc(S.ctx.itemTag(x))}</div></div>
     </div>`).join('');
   const col = a ? covVerdictColor(a) : '';
   const det = a ? `
     <div class="t3d-det">
       <div class="cov-oro-h" style="margin-bottom:6px"><b>${esc(a.clave)}</b> · ${esc(a.etiqueta)}</div>
       <span class="cov-verdict" style="background:${col}22;color:${col};border:1px solid ${col}">${esc(a.veredicto)}</span>
-      <div class="cov-note">${a.distancia_km} km · ${a.rssi_previsto_dbm} dBm previstos ·
-        ${a.mejor_sf ? 'SF' + a.mejor_sf + (a.mejor_dr ? ' (' + esc(a.mejor_dr) + ')' : '') : 'sin cobertura'}</div>
+      <div class="cov-note">${S.ctx.itemDetail(a)}</div>
       ${covProfileSvgCore(a, false, false)}
-      ${a.obstaculo ? `<div class="cov-note">⛰ ${covObstacleText(a)}</div>` : ''}
+      ${a.obstaculo ? `<div class="cov-note">⛰ ${S.ctx.obstacleText(a)}</div>` : ''}
       <div class="cov-actions">
         <button class="btn-sm" onclick="t3FramePath(t3.s)">🎯 Ver de lado</button>
         ${a.obstaculo ? '<button class="btn-sm" onclick="t3FramePath(t3.s, true)">⛰ Ir al obstáculo</button>' : ''}
@@ -3525,7 +3625,7 @@ function t3Side(S) {
     ${chk('curtain', 'Cortina entre el terreno y la línea de vista')}
     ${chk('fresnel', 'Zona de Fresnel del perfil elegido')}
     ${chk('labels', 'Nombres junto a los puntos')}
-    ${chk('others', 'Otros gateways del monitor')}
+    ${(S.ctx.gateways || []).length ? chk('others', 'Otros gateways del monitor') : ''}
     <div class="sp-section-title">Perfiles (${S.items.length})</div>
     <div class="cov-hint">Línea de vista desde la antena: <span style="color:#56d364">libre</span> ·
       <span style="color:#f0c040">Fresnel invadido</span> · <span style="color:#f85149">obstruida</span>; punteada donde la tapa
@@ -3534,56 +3634,156 @@ function t3Side(S) {
     ${items || '<div class="cov-hint">Sin perfiles todavía.</div>'}
     ${det}
     <div class="sp-section-title">Cobertura</div>
-    ${res.tiers.map(t => `<div class="cov-note" style="margin:2px 0"><span class="cov-sw" style="background:${t.color}"></span>${esc(t.name)} · ${esc(t.sf_label)}</div>`).join('')}
+    ${res.tiers.map(t => `<div class="cov-note" style="margin:2px 0"><span class="cov-sw" style="background:${t.color}"></span>${esc(S.ctx.tierLabel(t))}</div>`).join('')}
     <div class="cov-actions">
       <button class="btn-sm" style="flex:1" onclick="t3Home(t3.s)">⟲ Vista inicial</button>
       <button class="btn-sm" style="flex:1" onclick="t3Snapshot()">📷 Descargar imagen</button>
     </div>
     <div class="cov-hint" style="margin-top:10px">Relieve: Copernicus GLO-30, el mismo modelo de superficie del cálculo (malla de
       ${T.nx} × ${T.ny} puntos, uno cada ~${Math.round(Math.max(T.paso_m.x, T.paso_m.y))} m). La Tierra se curva con k = 4/3 vista
-      desde el gateway, así la línea de vista choca o despeja igual que en el perfil. Clic en el terreno para ver un punto y
-      trazar su línea de vista.</div>`;
+      desde ${S.ctx.site.el}, así la línea de vista choca o despeja igual que en el perfil. Clic en el terreno para ver un punto
+      y trazar su línea de vista.</div>`;
 }
 
-// Imagen PNG de la vista: el lienzo 3D más las etiquetas, la leyenda y los créditos dibujados encima
-function t3Snapshot() {
-  const S = t3.s;
-  if (!S || !S.renderer) return;
-  t3Render(S);
-  const src = S.renderer.domElement, k = src.width / S.W;
-  const cv = document.createElement('canvas'); cv.width = src.width; cv.height = src.height;
-  const g = cv.getContext('2d');
-  const gr = g.createLinearGradient(0, 0, 0, cv.height);
-  gr.addColorStop(0, '#050d17'); gr.addColorStop(.55, '#10263b'); gr.addColorStop(1, '#2b4058');
-  g.fillStyle = gr; g.fillRect(0, 0, cv.width, cv.height);
-  g.drawImage(src, 0, 0);
-  g.scale(k, k);
-  const v = new S.L.THREE.Vector3();
-  S.labels.forEach(({obj, o}) => {
-    obj.getWorldPosition(v); v.project(S.cam);
-    if (v.z < -1 || v.z > 1 || Math.abs(v.x) > 1.05 || Math.abs(v.y) > 1.05) return;
-    const x = (v.x + 1) / 2 * S.W, y = (1 - v.y) / 2 * S.H, r = (o.size || 22) / 2;
-    if (o.tag && S.P.labels) {
-      g.font = `${o.main ? 'bold 12px' : '11px'} sans-serif`;
-      const tw = g.measureText(o.tag).width;
-      g.fillStyle = 'rgba(13,17,23,.85)'; g.fillRect(x + r + 4, y - 9, tw + 12, 18);
-      g.fillStyle = '#e1e4e8'; g.fillText(o.tag, x + r + 10, y + 4);
-    }
-    covCanvasPin(g, x, y, o.pin || '', o.color, r);
+// Brújula de las imágenes: la aguja roja apunta al norte, girada con el rumbo de la cámara como en la pantalla
+function t3CanvasCompass(g, x, y, az) {
+  g.save(); g.translate(x, y);
+  g.fillStyle = 'rgba(13,17,23,.8)'; g.strokeStyle = '#8b949e'; g.lineWidth = 1;
+  g.beginPath(); g.arc(0, 0, 17, 0, 2 * Math.PI); g.fill(); g.stroke();
+  g.save(); g.rotate(az);
+  g.fillStyle = '#f85149'; g.beginPath(); g.moveTo(0, -14); g.lineTo(-5, 0); g.lineTo(5, 0); g.closePath(); g.fill();
+  g.fillStyle = '#c9d1d9'; g.beginPath(); g.moveTo(0, 14); g.lineTo(-5, 0); g.lineTo(5, 0); g.closePath(); g.fill();
+  g.restore();
+  // la N va derecha, junto a la punta roja
+  const nx = Math.sin(az) * 25, ny = -Math.cos(az) * 25;
+  g.font = 'bold 12px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.lineWidth = 3; g.strokeStyle = 'rgba(13,17,23,.85)'; g.strokeText('N', nx, ny);
+  g.fillStyle = '#fff'; g.fillText('N', nx, ny);
+  g.restore();
+}
+
+// Leyenda en una franja debajo de la imagen, para el reporte: así no tapa etiquetas. Sin g solo mide y devuelve la altura.
+function t3LegendBand(g, W, rows, head, y0) {
+  const c = g || document.createElement('canvas').getContext('2d'), pad = 14, lh = 22, pos = [];
+  c.font = 'bold 13px sans-serif';
+  let x = pad + c.measureText(head).width + 20, y = 0;
+  c.font = '13px sans-serif';
+  rows.forEach(([col, txt]) => {
+    const w = 20 + c.measureText(txt).width + 18;
+    if (x + w > W - pad && x > pad) { x = pad; y += lh; }
+    pos.push([x, y, col, txt]); x += w;
   });
-  const head = document.getElementById('t3d-t1').textContent, sub = document.getElementById('t3d-t2').textContent;
-  g.fillStyle = '#fff'; g.font = 'bold 16px sans-serif'; g.fillText(head, 14, 28);
-  g.fillStyle = '#c9d1d9'; g.font = '12px sans-serif'; g.fillText(sub, 14, 46);
-  const rows = (S.P.cov ? S.ctx.res.tiers.map(t => [t.color, `${t.name} · ${t.sf_label}`]) : [])
+  const h = y + lh + 2 * pad - 6;
+  if (!g) return h;
+  const ym = y0 + pad + lh / 2 - 3;
+  g.fillStyle = '#f6f8fa'; g.fillRect(0, y0, W, h);
+  g.fillStyle = '#d0d7de'; g.fillRect(0, y0, W, 1);
+  g.textBaseline = 'middle'; g.textAlign = 'left';
+  g.fillStyle = '#24292f'; g.font = 'bold 13px sans-serif'; g.fillText(head, pad, ym);
+  g.font = '13px sans-serif';
+  pos.forEach(([x, y, col, txt]) => {
+    g.fillStyle = col; g.fillRect(x, ym + y - 7, 14, 14);
+    g.fillStyle = '#24292f'; g.fillText(txt, x + 20, ym + y);
+  });
+  g.textBaseline = 'alphabetic';
+  return h;
+}
+
+// Imagen de la vista: el lienzo 3D con las etiquetas, la brújula y los créditos dibujados encima, y si se piden, título
+// y leyenda (legend: true, en un recuadro como en pantalla; 'band', en una franja debajo).
+// o: {head, sub, legend, u (escala de textos y marcadores; el reporte los necesita más grandes)}
+function t3Compose(S, o) {
+  o = o || {};
+  t3Render(S);
+  const src = S.renderer.domElement, u = o.u || 1, k = src.width / S.W, W = S.W / u, H = S.H / u;
+  const rows = !o.legend ? [] : (S.P.cov ? S.ctx.res.tiers.map(t => [t.color, S.ctx.tierLabel(t)]) : [])
     .concat([['#56d364', 'Línea de vista libre'], ['#f0c040', 'Fresnel invadido'], ['#f85149', 'Obstruida'],
              ['#ffd33d', 'Corte del terreno']])
     .concat(S.P.curtain ? [['#b07a3c', 'Terreno que tapa la línea']] : []);
-  covCanvasLegend({g, W: S.W, H: S.H}, 'Cobertura LoRaWAN y perfiles', rows, true);
-  const attr = document.getElementById('t3d-attr').textContent + ` · exageración vertical ${S.P.exag}×`;
+  const band = o.legend === 'band' ? t3LegendBand(null, W, rows, S.ctx.legendHead) : 0;
+  const cv = document.createElement('canvas'); cv.width = src.width; cv.height = src.height + Math.ceil(band * k * u);
+  const g = cv.getContext('2d');
+  const gr = g.createLinearGradient(0, 0, 0, src.height);
+  gr.addColorStop(0, '#050d17'); gr.addColorStop(.55, '#10263b'); gr.addColorStop(1, '#2b4058');
+  g.fillStyle = gr; g.fillRect(0, 0, src.width, src.height);
+  g.drawImage(src, 0, 0);
+  g.scale(k * u, k * u);   // de aquí en adelante, en unidades de W × H
+  const v = new S.L.THREE.Vector3();
+  S.labels.forEach(({obj, o: lo}) => {
+    obj.getWorldPosition(v); v.project(S.cam);
+    if (v.z < -1 || v.z > 1 || Math.abs(v.x) > 1.05 || Math.abs(v.y) > 1.05) return;
+    const x = (v.x + 1) / 2 * W, y = (1 - v.y) / 2 * H, r = (lo.size || 22) / 2;
+    if (lo.tag && S.P.labels) {
+      g.font = `${lo.main ? 'bold 12px' : '11px'} sans-serif`;
+      const tw = g.measureText(lo.tag).width;
+      g.fillStyle = 'rgba(13,17,23,.85)'; g.fillRect(x + r + 4, y - 9, tw + 12, 18);
+      g.fillStyle = '#e1e4e8'; g.fillText(lo.tag, x + r + 10, y + 4);
+    }
+    covCanvasPin(g, x, y, lo.pin || '', lo.color, r);
+  });
+  if (o.head) {
+    g.fillStyle = '#fff'; g.font = 'bold 16px sans-serif'; g.fillText(o.head, 14, 28);
+    if (o.sub) { g.fillStyle = '#c9d1d9'; g.font = '12px sans-serif'; g.fillText(o.sub, 14, 46); }
+  }
+  if (band) t3LegendBand(g, W, rows, S.ctx.legendHead, H);
+  else if (o.legend) covCanvasLegend({g, W, H}, S.ctx.legendHead, rows, true);
+  if (o.legend) t3CanvasCompass(g, 34, H - 34, t3Azimuth(S));   // abajo a la izquierda, lejos del recuadro de la leyenda
+  else t3CanvasCompass(g, W - 34, 34, t3Azimuth(S));
+  const attr = t3AttrText(S) + ` · exageración vertical ${S.P.exag}×`;
   g.font = '11px sans-serif';
   const aw = g.measureText(attr).width + 12;
-  g.fillStyle = 'rgba(255,255,255,.88)'; g.fillRect(S.W - aw - 4, S.H - 22, aw, 17);
-  g.fillStyle = '#333'; g.fillText(attr, S.W - aw + 2, S.H - 9);
+  g.fillStyle = 'rgba(255,255,255,.88)'; g.fillRect(W - aw - 4, H - 22, aw, 17);
+  g.fillStyle = '#333'; g.fillText(attr, W - aw + 2, H - 9);
+  return cv;
+}
+
+// Imágenes 3D para el reporte: la vista general y cada perfil visto de lado (el sitio a la izquierda, como en la
+// gráfica 2D), dibujadas fuera de pantalla con la misma escena y la imagen y exageración que se usaron en la vista.
+// Los perfiles van sin la mancha (sus colores se confunden con los del veredicto) y con al menos 3× de exageración:
+// a lo largo de varios km el relieve real se ve casi plano. Los textos y marcadores van más grandes (u) para que se
+// lean en la hoja: la general a todo lo ancho y los perfiles de dos en dos.
+// Devuelve {imagen, exag, exag_perfiles, overview, profiles: [en el orden de los perfiles]} en JPEG base64.
+async function t3ReportImages(ctx, onStage) {
+  const P = Object.assign(t3Prefs(), {cov: true, curtain: true, fresnel: true, labels: true});
+  const S = t3NewState(ctx, P);
+  S.offscreen = true;
+  const jpg = cv => cv.toDataURL('image/jpeg', 0.86).split(',')[1];
+  try {
+    await t3Prepare(S);
+    t3Scene(S, 1650, 1050);
+    if (P.img !== 'rel') {
+      if (onStage) onStage(T3_IMG[P.img].name);
+      const r = await t3Tiles(S, P.img);
+      if (r.ok) t3SetBase(S, r.cv, P.img);
+    }
+    const out = {imagen: S.shownImg, exag: P.exag, exag_perfiles: Math.max(P.exag, 3), overview: null, profiles: []};
+    S.lineK = 1.5;
+    t3Overlays(S);
+    t3SetPose(S, t3HomePose(S));
+    out.overview = jpg(t3Compose(S, {legend: 'band', u: 1.6}));
+    t3Size(S, 1000, 600);
+    S.lineK = 1.6; P.labels = false;
+    P.cov = S.covMesh.visible = false;
+    P.exag = S.world.scale.y = out.exag_perfiles;
+    for (const a of S.items) {
+      if (a.tipo === 'enlace') continue;
+      S.sel = S.only = a.clave;
+      t3Overlays(S);
+      t3SetPose(S, t3PathPose(S, a, {el: 0.22}));
+      out.profiles.push(jpg(t3Compose(S, {u: 1.9})));
+    }
+    return out;
+  } finally {
+    t3Dispose(S);
+  }
+}
+
+// Imagen PNG de la vista tal como se ve, con el título y la leyenda abajo (en pantalla va en el panel)
+function t3Snapshot() {
+  const S = t3.s;
+  if (!S || !S.renderer) return;
+  const cv = t3Compose(S, {head: document.getElementById('t3d-t1').textContent,
+                           sub: document.getElementById('t3d-t2').textContent, legend: 'band'});
   cv.toBlob(b => {
     if (!b) return;
     const el = document.createElement('a');
@@ -3829,6 +4029,8 @@ function sfxRender(res) {
       <button class="btn-sm" style="flex:1;border-color:#1f6feb;color:#58a6ff" onclick="sfxReport('docx')" title="Reporte ejecutivo en Word (.docx), editable">📝 Reporte Word</button>
       <button class="btn-sm" style="flex:1;border-color:#da3633;color:#ff7b72" onclick="sfxReport('pdf')" title="Reporte ejecutivo en PDF">📕 Reporte PDF</button>
     </div>
+    <button class="btn-sm" style="width:100%;margin:-4px 0 10px;border-color:#2ea043;color:#56d364" onclick="sfxOpen3D()"
+      title="Relieve en 3D con la mancha de cobertura y las líneas de vista de los perfiles">🏔 Vista 3D del terreno y los perfiles</button>
     <div class="kpi-row">
       <div class="kpi"><div class="kn">${s.area_con_reserva_km2}</div><div class="kl">km² exterior con reserva</div></div>
       <div class="kpi"><div class="kn">${s.area_interior_km2}</div><div class="kl">km² interior</div></div>
@@ -4265,6 +4467,7 @@ function sfxProfilesHtml(d) {
     <div class="cov-actions">
       <button class="btn-sm" onclick="sfxStartPick('lim')" title="Elegir en el mapa otro destino para el perfil L">📍 Mover el punto L</button>
       ${sfx.oroLim ? '<button class="btn-sm" onclick="sfxResetLim()">↺ L al límite de cobertura</button>' : ''}
+      <button class="btn-sm" style="border-color:#2ea043;color:#56d364" onclick="sfxOpen3D()" title="Ver estos perfiles sobre el relieve en 3D">🏔 Ver en 3D</button>
     </div>`;
 }
 
@@ -4278,16 +4481,53 @@ function sfxShowProfile(clave) {
 
 function sfxResetLim() { sfx.oroLim = null; sfxRunProfiles(true); }
 
+// ── Vista 3D: la misma de LoRa, con el margen y las zonas de Sigfox ──
+function sfxCtx3D(res) {
+  const gw = sfx.gwId ? (window._gwMap || {})[sfx.gwId] : null;
+  return {
+    res, title: gw ? (gw.name || gw.gateway_id) : 'Estación Sigfox', site: {el: 'la estación', del: 'de la estación'},
+    legendHead: 'Cobertura Sigfox (subida) y perfiles',
+    tierLabel: t => `${t.name} · ${t.uso}`,
+    itemTag: a => `margen ${sfxDb(a.margen_db)} dB`,
+    itemDetail: a => `${a.distancia_km} km · margen ${sfxDb(a.margen_db)} dB · ` +
+      (a.zona ? esc(a.zona.name) + ' (' + esc(a.zona.uso) + ')' : 'sin cobertura'),
+    obstacleText: sfxObstacleText,
+    profiles: sfxRunProfiles(false).then(o => o ? o.data.items : []),
+    links: sfx.links.filter(a => map.distance([a.gateway.lat, a.gateway.lon], [res.site.lat, res.site.lon]) < 5),
+    search: sfxSearchFor(res), gateways: [],
+    analyzeLink: async (lat, lon) => {
+      const a = await covPost('/sigfox/link', {gw_lat: res.site.lat, gw_lon: res.site.lon, dev_lat: lat, dev_lon: lon,
+                                               params: res.params});
+      if (sfx.result === res) {   // también queda en el panel, en el mapa y en el reporte
+        sfx.links.push(a);
+        if (sfx.links.length > 8) sfx.links.shift();
+        sfxClearLink(); sfxDrawLink(a);
+        sfxEl('link').innerHTML = sfxLinkHtml(a);
+      }
+      return a;
+    },
+  };
+}
+
+function sfxOpen3D() {
+  if (!sfx.result) { sfxMsg('Primero calcula una cobertura.', true); return; }
+  t3Open(sfxCtx3D(sfx.result));
+}
+
 // ── Reporte ejecutivo en Word / PDF (lo arma el servidor; el caso solo va al reporte) ──
-async function sfxReportFile(fmt) {
+async function sfxReportFile(fmt, stage) {
+  stage = stage || (() => {});
   const res = sfx.result, search = sfxSearchFor(res);
   const oro = await sfxRunProfiles(false);   // perfiles vigentes para este sitio y esta búsqueda
+  stage('mapa');
   const snap = await covSnapshot(res, sfx.links, search, oro && oro.data,
                                  {head: 'Cobertura Sigfox (subida)', solid: a => a.cubierto});
   const ssnap = search ? await covSearchSnapshot(search).catch(() => null) : null;
   const profiles = [], oroProfiles = [];
   for (const a of sfx.links) profiles.push(await covProfilePng(a).catch(() => null));
   if (oro) for (const a of oro.data.items) oroProfiles.push(await covProfilePng(a).catch(() => null));
+  const v3 = await covReport3D(sfxCtx3D(res), stage);
+  stage('armando el documento');
   const gw = sfx.gwId ? (window._gwMap || {})[sfx.gwId] : null;
   const info = (gw && gw.site) || {};
   const strip = a => Object.assign({}, a, {perfil: undefined});
@@ -4301,6 +4541,7 @@ async function sfxReportFile(fmt) {
     orography: oro ? Object.assign({}, oro.data, {items: oro.data.items.map(strip)}) : null,
     orography_profiles: oroProfiles,
     search_map_jpeg: ssnap ? ssnap.url.split(',')[1] : null,
+    view3d: v3.v3,
   };
   const r = await fetch(API + '/sigfox/report', {method: 'POST', headers: authHeaders(), body: JSON.stringify(body)});
   if (r.status === 401) { doLogout(); throw new Error('La sesión expiró'); }
@@ -4310,22 +4551,23 @@ async function sfxReportFile(fmt) {
   }
   const cd = r.headers.get('Content-Disposition') || '';
   const m = cd.match(/filename\*=UTF-8''([^;]+)/i) || cd.match(/filename="([^"]+)"/i);
-  return {blob: await r.blob(), filename: m ? decodeURIComponent(m[1]) : `Reporte_cobertura_Sigfox.${fmt}`, basemap: snap.basemap};
+  return {blob: await r.blob(), filename: m ? decodeURIComponent(m[1]) : `Reporte_cobertura_Sigfox.${fmt}`,
+          basemap: snap.basemap, err3d: v3.err};
 }
 
 async function sfxReport(fmt) {
   if (!sfx.result) { sfxMsg('Primero calcula una cobertura.', true); return; }
   if (sfx.reporting) return;
   sfx.reporting = true;
-  sfxMsg(`⏳ Generando el reporte ejecutivo en ${fmt === 'pdf' ? 'PDF' : 'Word'} con el mapa…`);
+  const F = fmt === 'pdf' ? 'PDF' : 'Word';
+  sfxMsg(`⏳ Generando el reporte ejecutivo en ${F}…`);
   try {
-    const f = await sfxReportFile(fmt);
+    const f = await sfxReportFile(fmt, t => sfxMsg(`⏳ Generando el reporte ejecutivo en ${F}: ${esc(t)}…`));
     const a = document.createElement('a');
     a.href = URL.createObjectURL(f.blob); a.download = f.filename;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 30000);
-    sfxMsg(f.basemap ? `✅ Reporte descargado: ${esc(f.filename)}`
-      : `Reporte descargado sin mapa base (no se pudieron cargar las teselas de OpenStreetMap): ${esc(f.filename)}`, !f.basemap);
+    sfxMsg(...covReportDone(f));
   } catch(e) {
     sfxMsg('❌ No se pudo generar el reporte: ' + esc(e.message), true);
   } finally {

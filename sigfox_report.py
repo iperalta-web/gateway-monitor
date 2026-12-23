@@ -15,7 +15,7 @@ from datetime import datetime
 
 import coverage_report as cr
 from coverage_report import (CW, MESES, MX_TZ, RUMBO, Blocks, ReportError, _compass, _dist_m, _image, _mast, _n,
-                             _olabel, _oname, _y)
+                             _olabel, _oname, _y, view3d_profiles, view3d_section, view3d_source)
 
 FORMATS = cr.FORMATS
 MAX_LINKS = 12
@@ -379,6 +379,8 @@ def _content(pl: dict, labels: dict) -> tuple[dict, Blocks]:
                   _n(r.get("interior_km2"), 2)] for r in pr],
                 [1.5, 1.05, 1.05, 1.05, 1.05, 1.1], bold={bi}, align=[None, "c", "c", "c", "c", "c"])
 
+    view3d_section(B, pl, "estación")
+
     # ── Sitios propuestos (Siting.ts) ──
     if search:
         o = search["original"]
@@ -538,12 +540,12 @@ def _content(pl: dict, labels: dict) -> tuple[dict, Blocks]:
         B.table(["Perfil", "Destino (lat, lon)", "Distancia · rumbo", "Cota máx. (vs. sitio)", "Línea de vista",
                  "Margen", "Alcanza para", "Antena p/ vista"], orows, [1.0, 1.1, 0.8, 1.05, 0.85, 0.7, 1.0, 0.6],
                 align=[None, None, "c", "c", None, "c", None, "c"])
-        cells = []
-        for i, a in enumerate(oro_items):
-            cells.append((_image(oro_profiles[i] if i < len(oro_profiles) else None, "un perfil del terreno"),
-                          f"{_olabel(a)} · {_n(a.get('distancia_km'), 2)} km al {RUMBO.get(a.get('rumbo'), '')} · "
-                          f"{_vshort(a.get('veredicto'))} · {_db(a.get('margen_db'))}"))
-        B.grid(cells)
+        def oro_cap(a):
+            return (f"{_olabel(a)} · {_n(a.get('distancia_km'), 2)} km al {RUMBO.get(a.get('rumbo'), '')} · "
+                    f"{_vshort(a.get('veredicto'))} · {_db(a.get('margen_db'))}")
+        B.grid([(_image(oro_profiles[i] if i < len(oro_profiles) else None, "un perfil del terreno"), oro_cap(a))
+                for i, a in enumerate(oro_items)])
+        view3d_profiles(B, pl, oro_items, oro_cap, "estación")
 
     # ── Puntos analizados ──
     if links:
@@ -655,9 +657,11 @@ def _content(pl: dict, labels: dict) -> tuple[dict, Blocks]:
         tech.append(("Búsqueda", f"{search.get('candidatos_evaluados')} puntos evaluados · malla de "
                                  f"{search.get('malla_m')} m · {_n(search.get('segundos'))} s"))
     B.kv(tech)
+    src3d = view3d_source(pl)
     B.p("Fuentes: terreno Copernicus DEM GLO-30 (© DLR / Airbus, distribuido por la ESA); mapa base, calles y "
-        "localidades © OpenStreetMap contributors; método de búsqueda del skill radio-planning (Siting.ts). Es una "
-        "predicción: el margen definitivo es el del radio planning de Sigfox y se valida con mensajes reales.", "note")
+        "localidades © OpenStreetMap contributors" + (f"; {src3d}" if src3d else "") + "; método de búsqueda del "
+        "skill radio-planning (Siting.ts). Es una predicción: el margen definitivo es el del radio planning de Sigfox y "
+        "se valida con mensajes reales.", "note")
     return meta, B
 
 
